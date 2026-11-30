@@ -18,6 +18,7 @@ const supervisorReply = ref('')
 
 // Rezultat Sub-Agenata (Provizija + SEF + Vaučer)
 const activeWorkflowResult = ref(null)
+const installmentAuditResult = ref(null)
 const commissionRate = ref(12)
 
 const currentEntity = computed(() => {
@@ -95,6 +96,15 @@ async function runAgentsOnRecord(recordId) {
   }
 }
 
+async function runInstallmentAudit() {
+  const res = await fetch(API_BASE + '/agents/audit-installments', {
+    headers: authHeaders()
+  })
+  if (res.ok) {
+    installmentAuditResult.value = await res.json()
+  }
+}
+
 async function sendToSupervisor() {
   if (!supervisorPrompt.value.trim()) return
   isSupervisorBusy.value = true
@@ -113,6 +123,9 @@ async function sendToSupervisor() {
       }
       if (data.workflow_output) {
         activeWorkflowResult.value = data.workflow_output
+      }
+      if (data.installment_audit) {
+        installmentAuditResult.value = data.installment_audit
       }
       supervisorPrompt.value = ''
     }
@@ -158,10 +171,20 @@ onMounted(loadWorkspace)
         </div>
 
         <div>
+          <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-2">Brze AI Revizije</div>
+          <button
+            @click="runInstallmentAudit"
+            class="w-full bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 px-3 py-2 rounded-lg text-xs font-semibold text-left transition cursor-pointer"
+          >
+            Kontrola rata i dugovanja putnika
+          </button>
+        </div>
+
+        <div>
           <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-2">
             Tvoji AI Sub-Agenti ({{ workspace.blueprint.enabled_agents.length }})
           </div>
-          <div class="space-y-2 max-h-72 overflow-y-auto pr-1">
+          <div class="space-y-2 max-h-64 overflow-y-auto pr-1">
             <div
               v-for="ag in workspace.blueprint.enabled_agents"
               :key="ag.agent_code"
@@ -202,7 +225,7 @@ onMounted(loadWorkspace)
           </div>
         </div>
         <p class="text-xs text-slate-400 mb-3">
-          Zadaj komandu za obračun provizije, SEF fakturisanje ili zatraži kreiranje novog specijalizovanog sub-agenta (npr. „Napravi agenta za praćenje druge rate putnika 15 dana pre polaska”).
+          Zadaj komandu za obračun provizije, proveru rata putnika (npr. „Proveri ko duguje za rate”) ili kreiranje novog sub-agenta.
         </p>
 
         <form @submit.prevent="sendToSupervisor" class="flex gap-3">
@@ -226,42 +249,91 @@ onMounted(loadWorkspace)
         </div>
       </section>
 
+      <!-- IZVEŠTAJ KONTROLE RATA I DUGOVANJA PUTNIKA -->
+      <section v-if="installmentAuditResult" class="bg-slate-900 border border-amber-500/40 rounded-2xl p-6 space-y-4">
+        <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+          <div>
+            <h3 class="text-base font-bold text-amber-400">Revizija Rata i Dugovanja Putnika</h3>
+            <p class="text-xs text-slate-400 mt-0.5">
+              Ukupno putnika: <strong class="text-white">{{ installmentAuditResult.ukupno_putnika }}</strong> |
+              Kritičnih uplata (kasni ili &le; 15 dana): <strong class="text-rose-400">{{ installmentAuditResult.kriticnih_uplata }}</strong> |
+              Ukupan preostali dug: <strong class="text-amber-300">{{ installmentAuditResult.ukupan_preostali_dug }} EUR</strong>
+            </p>
+          </div>
+          <button @click="installmentAuditResult = null" class="text-xs text-slate-400 hover:text-white cursor-pointer">Zatvori &times;</button>
+        </div>
+
+        <div v-if="!installmentAuditResult.stavke.length" class="text-xs text-slate-400">
+          Nema unetih putnika u evidenciji „Putnici i rate”. Prebaci se na tu karticu u levom meniju i unesi prvog putnika.
+        </div>
+        <div v-else class="overflow-x-auto border border-slate-800 rounded-xl">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-950 text-slate-400 border-b border-slate-800">
+              <tr>
+                <th class="px-4 py-2.5">Putnik</th>
+                <th class="px-4 py-2.5">Aranžman</th>
+                <th class="px-4 py-2.5">Ukupno</th>
+                <th class="px-4 py-2.5">Avans</th>
+                <th class="px-4 py-2.5">Preostali dug</th>
+                <th class="px-4 py-2.5">Rok uplate</th>
+                <th class="px-4 py-2.5">Status</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800">
+              <tr v-for="(s, i) in installmentAuditResult.stavke" :key="i">
+                <td class="px-4 py-2.5 font-medium text-white">{{ s.ime_prezime }}</td>
+                <td class="px-4 py-2.5 text-slate-300">{{ s.aranzman }}</td>
+                <td class="px-4 py-2.5 text-slate-300">{{ s.ukupna_cena }} EUR</td>
+                <td class="px-4 py-2.5 text-emerald-400">{{ s.uplaceni_avans }} EUR</td>
+                <td class="px-4 py-2.5 font-bold text-amber-300">{{ s.preostali_dug }} EUR</td>
+                <td class="px-4 py-2.5 text-slate-300">{{ s.rok_uplate }}</td>
+                <td class="px-4 py-2.5">
+                  <span
+                    :class="s.status.includes('KASNI') || s.status.includes('USKORO') ? 'bg-rose-500/20 text-rose-300 border-rose-500/40' : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'"
+                    class="px-2 py-0.5 rounded border text-[11px] font-medium"
+                  >
+                    {{ s.status }}
+                  </span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       <!-- REZULTAT SUB-AGENATA (Provizija + SEF e-Faktura + Putnički Vaučer) -->
       <section v-if="activeWorkflowResult" class="bg-slate-900 border border-emerald-500/40 rounded-2xl p-6 space-y-4">
         <div class="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h3 class="text-base font-bold text-emerald-400">Izveštaj Sub-Agenata za izabrani aranžman</h3>
+          <h3 class="text-base font-bold text-emerald-400">Izveštaj Sub-Agenata za izabrani zapis</h3>
           <button @click="activeWorkflowResult = null" class="text-xs text-slate-400 hover:text-white cursor-pointer">Zatvori &times;</button>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <!-- 1. Obračun provizije -->
           <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 text-xs space-y-1.5">
             <div class="font-bold text-indigo-400 uppercase tracking-wider mb-2">1. Obračun Subagentske Provizije</div>
-            <div>Bruto cena aranžmana: <span class="font-semibold text-white">{{ activeWorkflowResult.commission_report.bruto_cena_aranzmana }}</span></div>
+            <div>Bruto cena aranžmana: <span class="font-semibold text-white">{{ activeWorkflowResult.commission_report.bruto_cena_aranzmana }} EUR</span></div>
             <div>Stopa provizije: <span class="font-semibold text-white">{{ activeWorkflowResult.commission_report.stopa_provizije_procenat }}%</span></div>
-            <div>Zarada agencije: <span class="font-bold text-emerald-400">{{ activeWorkflowResult.commission_report.zarada_subagenta }}</span></div>
-            <div>Neto uplata turoperatoru: <span class="font-semibold text-white">{{ activeWorkflowResult.commission_report.neto_uplata_turoperatoru }}</span></div>
+            <div>Zarada agencije: <span class="font-bold text-emerald-400">{{ activeWorkflowResult.commission_report.zarada_subagenta }} EUR</span></div>
+            <div>Neto uplata turoperatoru: <span class="font-semibold text-white">{{ activeWorkflowResult.commission_report.neto_uplata_turoperatoru }} EUR</span></div>
             <p class="text-[11px] text-slate-500 pt-1">{{ activeWorkflowResult.commission_report.poreska_napomena }}</p>
           </div>
 
-          <!-- 2. SEF e-Faktura nacrt -->
           <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 text-xs space-y-1.5">
             <div class="font-bold text-indigo-400 uppercase tracking-wider mb-2">2. Nacrt SEF e-Fakture</div>
             <div>Broj fakture: <span class="font-semibold text-white">{{ activeWorkflowResult.sef_invoice_draft.broj_fakture }}</span></div>
             <div>Stavka: <span class="text-slate-300">{{ activeWorkflowResult.sef_invoice_draft.stavka }}</span></div>
-            <div>Iznos za fakturisanje: <span class="font-bold text-emerald-400">{{ activeWorkflowResult.sef_invoice_draft.iznos_za_naplatu }}</span></div>
+            <div>Iznos za fakturisanje: <span class="font-bold text-emerald-400">{{ activeWorkflowResult.sef_invoice_draft.iznos_za_naplatu }} EUR</span></div>
             <div>Status: <span class="bg-emerald-500/10 text-emerald-300 px-2 py-0.5 rounded">{{ activeWorkflowResult.sef_invoice_draft.status }}</span></div>
           </div>
         </div>
 
-        <!-- 3. Putnički vaučer -->
         <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 text-xs">
           <div class="font-bold text-indigo-400 uppercase tracking-wider mb-2">3. Putnički Vaučer / Potvrda o putovanju</div>
           <pre class="whitespace-pre-wrap font-mono text-slate-300 text-xs leading-relaxed">{{ activeWorkflowResult.travel_voucher_text }}</pre>
         </div>
       </section>
 
-      <!-- FORMA ZA UNOS ARANŽMANA -->
+      <!-- FORMA ZA UNOS -->
       <div>
         <h2 class="text-xl font-bold text-white mb-4">{{ currentEntity.plural_label }}</h2>
 

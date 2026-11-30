@@ -16,9 +16,32 @@ from backend.app.core.security import (
     get_current_tenant,
 )
 from backend.app.models.tenant import Tenant, User, DynamicRecord
-from backend.app.schemas.blueprint import TenantBlueprint
+from backend.app.schemas.blueprint import TenantBlueprint, CustomEntitySchema, CustomFieldSchema
 from agents.architect_agent.generator import generate_tenant_blueprint
 from agents.travel_suite.supervisor import run_record_workflow, ask_supervisor
+from agents.travel_suite.tools import audit_passenger_installments
+
+PASSENGER_ENTITY_SCHEMA = CustomEntitySchema(
+    entity_name="Putnik",
+    plural_label="Putnici i rate",
+    fields=[
+        CustomFieldSchema(name="ime_prezime", label="Ime i prezime putnika", field_type="text", required=True, options=[]),
+        CustomFieldSchema(name="broj_pasosa", label="Broj pasoša", field_type="text", required=True, options=[]),
+        CustomFieldSchema(name="telefon", label="Telefon / Kontakt", field_type="text", required=True, options=[]),
+        CustomFieldSchema(name="aranzman", label="Aranžman / Destinacija", field_type="text", required=True, options=[]),
+        CustomFieldSchema(name="datum_polaska", label="Datum polaska", field_type="date", required=True, options=[]),
+        CustomFieldSchema(name="ukupna_cena", label="Ukupna cena (EUR)", field_type="currency", required=True, options=[]),
+        CustomFieldSchema(name="uplaceni_avans", label="Uplaćeni avans (EUR)", field_type="currency", required=True, options=[]),
+        CustomFieldSchema(name="rok_uplate", label="Rok za ostatak duga", field_type="date", required=True, options=[]),
+    ]
+)
+
+def _ensure_travel_entities(bp: TenantBlueprint) -> TenantBlueprint:
+    if bp.industry_code == "travel_agency":
+        names = [e.entity_name for e in bp.custom_entities]
+        if "Putnik" not in names:
+            bp.custom_entities.append(PASSENGER_ENTITY_SCHEMA)
+    return bp
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -29,7 +52,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Biz Platform Core API",
     description="Multi-tenant B2B SaaS Meta-Generator sa hijerarhijom AI agenata",
-    version="0.3.0",
+    version="0.4.0",
     lifespan=lifespan
 )
 
@@ -89,7 +112,7 @@ async def register_tenant(
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Korisnik sa ovim email-om već postoji.")
 
-    blueprint = generate_tenant_blueprint(payload.activity_description)
+    blueprint = _ensure_travel_entities(generate_tenant_blueprint(payload.activity_description))
 
     new_tenant = Tenant(
         company_name=payload.company_name,
@@ -133,21 +156,36 @@ async def login_tenant(
     tenant_res = await db.execute(select(Tenant).where(Tenant.id == user.tenant_id))
     tenant = tenant_res.scalar_one()
 
+    bp = _ensure_travel_entities(TenantBlueprint.model_validate(tenant.blueprint_json))
+    if bp.model_dump() != tenant.blueprint_json:
+        tenant.blueprint_json = bp.model_dump()
+        flag_modified(tenant, "blueprint_json")
+        await db.commit()
+
     token = create_access_token(user_id=user.id, tenant_id=tenant.id)
     return AuthTenantResponse(
         access_token=token,
         tenant_id=tenant.id,
         company_name=tenant.company_name,
-        blueprint=TenantBlueprint.model_validate(tenant.blueprint_json)
+        blueprint=bp
     )
 
 @app.get("/api/v1/workspace/me", response_model=TenantWorkspaceResponse)
-async def get_my_workspace(current_tenant: Tenant = Depends(get_current_tenant)):
+async def get_my_workspace(
+    current_tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db)
+):
+    bp = _ensure_travel_entities(TenantBlueprint.model_validate(current_tenant.blueprint_json))
+    if bp.model_dump() != current_tenant.blueprint_json:
+        current_tenant.blueprint_json = bp.model_dump()
+        flag_modified(current_tenant, "blueprint_json")
+        await db.commit()
+
     return TenantWorkspaceResponse(
         tenant_id=current_tenant.id,
         company_name=current_tenant.company_name,
         pib=current_tenant.pib,
-        blueprint=TenantBlueprint.model_validate(current_tenant.blueprint_json)
+        blueprint=bp
     )
 
 @app.post("/api/v1/records/{entity_name}", response_model=DynamicRecordResponse)
@@ -215,6 +253,19 @@ async def execute_agents_on_record(
         commission_rate=payload.commission_rate
     )
 
+@app.get("/api/v1/agents/audit-installments")
+async def run_installment_audit_endpoint(
+    current_tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(
+        select(DynamicRecord)
+        .where(DynamicRecord.tenant_id == current_tenant.id, DynamicRecord.entity_name == "Putnik")
+        .order_by(DynamicRecord.created_at.desc())
+    )
+    passengers = [r.data for r in res.scalars().all()]
+    return audit_passenger_installments(passengers)
+
 @app.post("/api/v1/agents/supervisor")
 async def chat_with_supervisor(
     payload: SupervisorChatRequest,
@@ -223,16 +274,24 @@ async def chat_with_supervisor(
 ):
     rec_res = await db.execute(
         select(DynamicRecord)
-        .where(DynamicRecord.tenant_id == current_tenant.id)
+        .where(DynamicRecord.tenant_id == current_tenant.id, DynamicRecord.entity_name != "Putnik")
         .order_by(DynamicRecord.created_at.desc())
     )
     records_data = [r.data for r in rec_res.scalars().all()]
+
+    pax_res = await db.execute(
+        select(DynamicRecord)
+        .where(DynamicRecord.tenant_id == current_tenant.id, DynamicRecord.entity_name == "Putnik")
+        .order_by(DynamicRecord.created_at.desc())
+    )
+    pax_data = [r.data for r in pax_res.scalars().all()]
 
     ai_result = ask_supervisor(
         company_name=current_tenant.company_name,
         pib=current_tenant.pib,
         blueprint_dict=current_tenant.blueprint_json,
         records=records_data,
+        passenger_records=pax_data,
         user_message=payload.message
     )
 

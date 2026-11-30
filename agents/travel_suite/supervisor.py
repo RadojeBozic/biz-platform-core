@@ -10,6 +10,7 @@ from agents.travel_suite.tools import (
     calculate_subagent_commission,
     generate_sef_invoice_draft,
     generate_travel_voucher,
+    audit_passenger_installments,
 )
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -34,7 +35,11 @@ class SupervisorDecision(BaseModel):
     )
     run_tools_on_latest_record: bool = Field(
         default=False,
-        description="Postavi na True ako korisnik traži obračun provizije, SEF fakturu ili vaučer za poslednji ili navedeni aranžman."
+        description="Postavi na True ako korisnik traži obračun provizije, SEF fakturu ili vaučer."
+    )
+    run_installment_audit: bool = Field(
+        default=False,
+        description="Postavi na True ako korisnik pita za rate putnika, dugovanja, avanse ili ko kasni sa uplatom."
     )
     commission_rate: float = Field(
         default=12.0,
@@ -58,28 +63,33 @@ def ask_supervisor(
     pib: str | None,
     blueprint_dict: Dict[str, Any],
     records: List[Dict[str, Any]],
+    passenger_records: List[Dict[str, Any]],
     user_message: str
 ) -> Dict[str, Any]:
     api_key = os.getenv("GEMINI_API_KEY")
     client = genai.Client(
         api_key=api_key,
-        http_options=types.HttpOptions(timeout=12_000),
+        http_options=types.HttpOptions(timeout=15_000),
     )
 
     system_prompt = f"""
 Ti si Super-Agent (Direktor operacija) za turističku agenciju "{company_name}".
-Tvoj zadatak je da pomažeš vlasniku agencije, koordiniraš postojeće sub-agente i po potrebi kreiraš nove specijalizovane sub-agente.
+Tvoj zadatak je da pomažeš vlasniku agencije, koordiniraš postojeće sub-agente, kontrolišeš rate putnika i po potrebi kreiraš nove sub-agente.
 
-Trenutno aktivni sub-agenti ove agencije:
+Aktivni sub-agenti:
 {blueprint_dict.get("enabled_agents", [])}
 
-Trenutni zapisi (aranžmani) u bazi agencije:
-{records[:10]}
+Aranžmani u bazi:
+{records[:8]}
+
+Putnici i uplate u bazi:
+{passenger_records[:10]}
 
 Pravila:
-1. Ako vlasnik traži da dodaš/napraviš novog pod-agenta (npr. za praćenje rata, vize, osiguranja, avio karte, marketing), popuni polje `create_subagent` sa preciznim imenom i instrukcijom na srpskom jeziku.
-2. Ako vlasnik traži obračun provizije, SEF fakturu ili vaučer, postavi `run_tools_on_latest_record = True` i izvuci procenat provizije ako ga je naveo.
-3. Odgovaraj konkretno, poslovno i jasno na srpskom jeziku.
+1. Ako vlasnik traži da dodaš novog pod-agenta, popuni `create_subagent` sa jasnim srpskim nazivom i instrukcijom.
+2. Ako vlasnik pita za dugovanja, rate, avanse ili rokove plaćanja putnika, postavi `run_installment_audit = True`.
+3. Ako vlasnik traži obračun provizije, SEF fakturu ili vaučer, postavi `run_tools_on_latest_record = True`.
+4. Odgovaraj konkretno i poslovno na srpskom jeziku.
 """
 
     decision: Optional[SupervisorDecision] = None
@@ -101,31 +111,39 @@ Pravila:
             continue
 
     if decision is None:
-        # Lokalni fallback ako model ne odgovori
         msg_lower = user_message.lower()
         wants_agent = "agent" in msg_lower or "napravi" in msg_lower or "dodaj" in msg_lower
+        wants_audit = "rat" in msg_lower or "dug" in msg_lower or "putni" in msg_lower or "uplat" in msg_lower
         decision = SupervisorDecision(
-            reply="Obradio sam tvoj zahtev koristeći lokalni operativni sistem agencije.",
+            reply="Izvršio sam proveru u bazi tvoje turističke agencije.",
             create_subagent=NewSubAgentSpec(
                 agent_code="custom_travel_assistant",
-                display_name="Specijalizovani Turistički Asistent",
-                system_instruction=f"Izvršava zadatak za agenciju {company_name}: {user_message}"
+                display_name="Kontrolor Rata i Rezervacija",
+                system_instruction=f"Prati uplate i rokove putnika za {company_name}: {user_message}"
             ) if wants_agent else None,
-            run_tools_on_latest_record=("proviz" in msg_lower or "sef" in msg_lower or "vaučer" in msg_lower or "faktur" in msg_lower),
+            run_tools_on_latest_record=("proviz" in msg_lower or "sef" in msg_lower or "vaučer" in msg_lower),
+            run_installment_audit=wants_audit,
             commission_rate=12.0
         )
 
     workflow_output = None
-    if decision.run_tools_on_latest_record and records:
-        workflow_output = run_record_workflow(
-            company_name=company_name,
-            pib=pib,
-            record_data=records[0],
-            commission_rate=decision.commission_rate
-        )
+    if decision.run_tools_on_latest_record:
+        target_rec = passenger_records[0] if passenger_records else (records[0] if records else None)
+        if target_rec:
+            workflow_output = run_record_workflow(
+                company_name=company_name,
+                pib=pib,
+                record_data=target_rec,
+                commission_rate=decision.commission_rate
+            )
+
+    installment_audit = None
+    if decision.run_installment_audit:
+        installment_audit = audit_passenger_installments(passenger_records)
 
     return {
         "reply": decision.reply,
         "new_subagent": decision.create_subagent.model_dump() if decision.create_subagent else None,
         "workflow_output": workflow_output,
+        "installment_audit": installment_audit,
     }

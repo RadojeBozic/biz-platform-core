@@ -1,35 +1,26 @@
-﻿from pydantic import BaseModel, Field
-from typing import List, Literal
-
-ModuleCode = Literal[
-    "sef_e_invoices",        # SEF e-Fakture i knjižna odobrenja
-    "contracts_registry",    # Registar ugovora (posredovanje / putovanja)
-    "commission_calculator", # Obračun agencijske provizije
-    "travel_vouchers",       # Turistički vaučeri i aranžmani
-    "property_listings",     # Baza nekretnina i katastarskih podataka
-    "crm_clients"            # Evidencija kupaca, zakupaca i putnika
-]
+﻿from typing import List, Literal, Optional
+from pydantic import BaseModel, Field
 
 class CustomFieldSchema(BaseModel):
-    name: str = Field(description="Tehnički naziv polja, npr. broj_parcele ili destinacija")
-    label: str = Field(description="Naziv polja na srpskom jeziku za UI formu")
+    name: str = Field(description="Tehničko ime polja (snake_case), npr. broj_pasosa")
+    label: str = Field(description="Ljudski čitljiv naziv polja na srpskom jeziku")
     field_type: Literal["text", "number", "date", "select", "currency"]
-    required: bool = Field(description="Da li je polje obavezno za unos")
-    options: List[str] = Field(description="Lista opcija ako je field_type 'select', inače prazna lista []")
+    required: bool = True
+    options: Optional[List[str]] = Field(default_factory=list, description="Opcije ako je field_type='select'")
 
 class CustomEntitySchema(BaseModel):
-    entity_name: str = Field(description="Naziv entiteta, npr. Nekretnina ili Aranzman")
-    plural_label: str = Field(description="Naziv u meniju, npr. Nekretnine ili Aranžmani")
+    entity_name: str = Field(description="Jednina naziva entiteta, npr. Aranzman ili Putnik")
+    plural_label: str = Field(description="Množina za meni, npr. Aranžmani")
     fields: List[CustomFieldSchema]
 
 class AgentConfigSchema(BaseModel):
-    agent_code: Literal["sef_billing_agent", "contract_assistant", "commission_auditor"]
-    display_name: str
-    system_instruction: str = Field(description="Specifično uputstvo za agenta prilagođeno ovoj firmi")
+    agent_code: str = Field(description="Jedinstveni snake_case kod agenta, npr. sef_billing_agent ili installment_tracker")
+    display_name: str = Field(description="Naziv agenta u interfejsu")
+    system_instruction: str = Field(description="Specifično uputstvo za agenta")
 
 class TenantBlueprint(BaseModel):
-    company_type: str = Field(description="Prepoznata delatnost na srpskom")
-    industry_code: Literal["real_estate_agency", "travel_agency", "general_b2b"]
-    active_modules: List[ModuleCode]
-    custom_entities: List[CustomEntitySchema]
-    enabled_agents: List[AgentConfigSchema]
+    company_type: str = Field(description="Prepoznata delatnost firme na srpskom")
+    industry_code: str = Field(description="Kod industrije, npr. travel_agency")
+    active_modules: List[str] = Field(description="Lista aktivnih modula za ovu firmu")
+    custom_entities: List[CustomEntitySchema] = Field(description="Prilagođene tabele/entiteti za firmu")
+    enabled_agents: List[AgentConfigSchema] = Field(description="Konfigurisani AI sub-agenti")
