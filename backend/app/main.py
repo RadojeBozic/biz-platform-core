@@ -1,7 +1,7 @@
 ﻿from contextlib import asynccontextmanager
 from typing import Any, Dict, List
 from uuid import UUID
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import FastAPI, Depends, HTTPException, status, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,7 +19,11 @@ from backend.app.models.tenant import Tenant, User, DynamicRecord
 from backend.app.schemas.blueprint import TenantBlueprint, CustomEntitySchema, CustomFieldSchema
 from agents.architect_agent.generator import generate_tenant_blueprint
 from agents.travel_suite.supervisor import run_record_workflow, ask_supervisor
-from agents.travel_suite.tools import audit_passenger_installments
+from agents.travel_suite.tools import (
+    audit_passenger_installments,
+    generate_voucher_pdf_bytes,
+    generate_sef_ubl_xml,
+)
 
 PASSENGER_ENTITY_SCHEMA = CustomEntitySchema(
     entity_name="Putnik",
@@ -52,7 +56,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Biz Platform Core API",
     description="Multi-tenant B2B SaaS Meta-Generator sa hijerarhijom AI agenata",
-    version="0.4.0",
+    version="0.5.0",
     lifespan=lifespan
 )
 
@@ -246,11 +250,70 @@ async def execute_agents_on_record(
     if not record:
         raise HTTPException(status_code=404, detail="Zapis nije pronađen.")
 
-    return run_record_workflow(
+    return {
+        "record_id": str(record.id),
+        **run_record_workflow(
+            company_name=current_tenant.company_name,
+            pib=current_tenant.pib,
+            record_data=record.data,
+            commission_rate=payload.commission_rate
+        )
+    }
+
+@app.get("/api/v1/export/voucher-pdf/{record_id}")
+async def download_voucher_pdf(
+    record_id: UUID,
+    current_tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(DynamicRecord).where(
+            DynamicRecord.id == record_id,
+            DynamicRecord.tenant_id == current_tenant.id
+        )
+    )
+    record = result.scalar_one_or_none()
+    if not record:
+        raise HTTPException(status_code=404, detail="Zapis nije pronađen.")
+
+    pdf_bytes = generate_voucher_pdf_bytes(
+        company_name=current_tenant.company_name,
+        pib=current_tenant.pib,
+        record_data=record.data
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="vaucer-{str(record_id)[:8]}.pdf"'}
+    )
+
+@app.get("/api/v1/export/sef-xml/{record_id}")
+async def download_sef_xml(
+    record_id: UUID,
+    commission_rate: float = 12.0,
+    current_tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(DynamicRecord).where(
+            DynamicRecord.id == record_id,
+            DynamicRecord.tenant_id == current_tenant.id
+        )
+    )
+    record = result.scalar_one_or_none()
+    if not record:
+        raise HTTPException(status_code=404, detail="Zapis nije pronađen.")
+
+    xml_str = generate_sef_ubl_xml(
         company_name=current_tenant.company_name,
         pib=current_tenant.pib,
         record_data=record.data,
-        commission_rate=payload.commission_rate
+        commission_rate=commission_rate
+    )
+    return Response(
+        content=xml_str.encode("utf-8"),
+        media_type="application/xml",
+        headers={"Content-Disposition": f'attachment; filename="sef-faktura-{str(record_id)[:8]}.xml"'}
     )
 
 @app.get("/api/v1/agents/audit-installments")

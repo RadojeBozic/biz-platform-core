@@ -96,6 +96,23 @@ async function runAgentsOnRecord(recordId) {
   }
 }
 
+async function downloadExportFile(endpointPath, filename) {
+  const token = localStorage.getItem('biz_token')
+  const res = await fetch(API_BASE + endpointPath, {
+    headers: { 'Authorization': 'Bearer ' + token }
+  })
+  if (!res.ok) return
+  const blob = await res.blob()
+  const url = window.URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.URL.revokeObjectURL(url)
+}
+
 async function runInstallmentAudit() {
   const res = await fetch(API_BASE + '/agents/audit-installments', {
     headers: authHeaders()
@@ -144,7 +161,7 @@ onMounted(loadWorkspace)
 
 <template>
   <div v-if="workspace" class="min-h-screen bg-slate-950 text-slate-100 flex">
-    <!-- Levi meni: Navigacija isključivo za ovu firmu -->
+    <!-- Levi meni -->
     <aside class="w-72 border-r border-slate-800 bg-slate-900/70 flex flex-col justify-between p-5 shrink-0">
       <div class="space-y-6">
         <div class="border-b border-slate-800 pb-4">
@@ -256,7 +273,7 @@ onMounted(loadWorkspace)
             <h3 class="text-base font-bold text-amber-400">Revizija Rata i Dugovanja Putnika</h3>
             <p class="text-xs text-slate-400 mt-0.5">
               Ukupno putnika: <strong class="text-white">{{ installmentAuditResult.ukupno_putnika }}</strong> |
-              Kritičnih uplata (kasni ili &le; 15 dana): <strong class="text-rose-400">{{ installmentAuditResult.kriticnih_uplata }}</strong> |
+              Kritičnih uplata: <strong class="text-rose-400">{{ installmentAuditResult.kriticnih_uplata }}</strong> |
               Ukupan preostali dug: <strong class="text-amber-300">{{ installmentAuditResult.ukupan_preostali_dug }} EUR</strong>
             </p>
           </div>
@@ -264,7 +281,7 @@ onMounted(loadWorkspace)
         </div>
 
         <div v-if="!installmentAuditResult.stavke.length" class="text-xs text-slate-400">
-          Nema unetih putnika u evidenciji „Putnici i rate”. Prebaci se na tu karticu u levom meniju i unesi prvog putnika.
+          Nema unetih putnika u evidenciji „Putnici i rate”.
         </div>
         <div v-else class="overflow-x-auto border border-slate-800 rounded-xl">
           <table class="w-full text-left text-xs">
@@ -301,11 +318,25 @@ onMounted(loadWorkspace)
         </div>
       </section>
 
-      <!-- REZULTAT SUB-AGENATA (Provizija + SEF e-Faktura + Putnički Vaučer) -->
+      <!-- REZULTAT SUB-AGENATA + DOWNLOAD DUGMAD (PDF Vaučer & SEF UBL XML) -->
       <section v-if="activeWorkflowResult" class="bg-slate-900 border border-emerald-500/40 rounded-2xl p-6 space-y-4">
-        <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
           <h3 class="text-base font-bold text-emerald-400">Izveštaj Sub-Agenata za izabrani zapis</h3>
-          <button @click="activeWorkflowResult = null" class="text-xs text-slate-400 hover:text-white cursor-pointer">Zatvori &times;</button>
+          <div class="flex items-center gap-2" v-if="activeWorkflowResult.record_id">
+            <button
+              @click="downloadExportFile('/export/voucher-pdf/' + activeWorkflowResult.record_id, 'putnicki-vaucer.pdf')"
+              class="bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold px-3.5 py-1.5 rounded-lg cursor-pointer transition"
+            >
+              Preuzmi PDF Vaučer
+            </button>
+            <button
+              @click="downloadExportFile('/export/sef-xml/' + activeWorkflowResult.record_id + '?commission_rate=' + commissionRate, 'sef-efaktura.xml')"
+              class="bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold px-3.5 py-1.5 rounded-lg cursor-pointer transition"
+            >
+              Preuzmi SEF XML (UBL 2.1)
+            </button>
+            <button @click="activeWorkflowResult = null" class="text-xs text-slate-400 hover:text-white ml-2 cursor-pointer">Zatvori &times;</button>
+          </div>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
