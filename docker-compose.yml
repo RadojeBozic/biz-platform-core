@@ -1,4 +1,4 @@
-services:
+﻿services:
   postgres:
     image: postgres:16-alpine
     container_name: biz_platform_db
@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: biz_secret_password
       POSTGRES_DB: biz_platform
     ports:
-      - "5433:5432"
+      - "5435:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
