@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: biz_platform_db
+    environment:
+      POSTGRES_USER: biz_admin
+      POSTGRES_PASSWORD: biz_secret_password
+      POSTGRES_DB: biz_platform
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    container_name: biz_platform_redis
+    ports:
+      - "6379:6379"
+
+volumes:
+  postgres_data:
