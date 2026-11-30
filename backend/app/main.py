@@ -55,8 +55,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Biz Platform Core API",
-    description="Multi-tenant B2B SaaS Meta-Generator sa hijerarhijom AI agenata",
-    version="0.5.0",
+    description="Multi-tenant B2B SaaS Meta-Generator sa Live App Customizer-om",
+    version="0.6.0",
     lifespan=lifespan
 )
 
@@ -358,11 +358,68 @@ async def chat_with_supervisor(
         user_message=payload.message
     )
 
+    bp = dict(current_tenant.blueprint_json)
+    changed = False
+
+    # 1. Dodavanje novog AI pod-agenta
     if ai_result.get("new_subagent"):
-        bp = dict(current_tenant.blueprint_json)
         agents_list = list(bp.get("enabled_agents", []))
         agents_list.append(ai_result["new_subagent"])
         bp["enabled_agents"] = agents_list
+        changed = True
+
+    # 2. Live App Customizer: Dodavanje novih polja u postojeće entitete
+    if ai_result.get("add_fields"):
+        entities_list = list(bp.get("custom_entities", []))
+        for new_f in ai_result["add_fields"]:
+            target_name = new_f.get("target_entity_name", "")
+            field_obj = {
+                "name": new_f["name"],
+                "label": new_f["label"],
+                "field_type": new_f.get("field_type", "text"),
+                "required": new_f.get("required", False),
+                "options": new_f.get("options", [])
+            }
+            matched = False
+            for ent in entities_list:
+                if ent["entity_name"].lower() == target_name.lower():
+                    existing_names = [f["name"] for f in ent["fields"]]
+                    if field_obj["name"] not in existing_names:
+                        ent["fields"].append(field_obj)
+                        changed = True
+                    matched = True
+                    break
+            if not matched and entities_list:
+                existing_names = [f["name"] for f in entities_list[0]["fields"]]
+                if field_obj["name"] not in existing_names:
+                    entities_list[0]["fields"].append(field_obj)
+                    changed = True
+        bp["custom_entities"] = entities_list
+
+    # 3. Live App Customizer: Kreiranje potpuno nove evidencije/tabele u levom meniju
+    if ai_result.get("create_entity"):
+        ce = ai_result["create_entity"]
+        entities_list = list(bp.get("custom_entities", []))
+        existing_ent_names = [e["entity_name"].lower() for e in entities_list]
+        if ce["entity_name"].lower() not in existing_ent_names:
+            entities_list.append({
+                "entity_name": ce["entity_name"],
+                "plural_label": ce["plural_label"],
+                "fields": [
+                    {
+                        "name": f["name"],
+                        "label": f["label"],
+                        "field_type": f.get("field_type", "text"),
+                        "required": f.get("required", False),
+                        "options": f.get("options", [])
+                    }
+                    for f in ce.get("fields", [])
+                ]
+            })
+            bp["custom_entities"] = entities_list
+            changed = True
+
+    if changed:
         current_tenant.blueprint_json = bp
         flag_modified(current_tenant, "blueprint_json")
         await db.commit()
