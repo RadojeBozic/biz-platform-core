@@ -396,6 +396,25 @@ async def chat_with_supervisor(
                     changed = True
         bp["custom_entities"] = entities_list
 
+    # 2b. Live App Customizer: Proširenje opcija postojećeg padajućeg menija (select polja)
+    if ai_result.get("update_field_options"):
+        entities_list = list(bp.get("custom_entities", []))
+        for upd in ai_result["update_field_options"]:
+            t_ent = upd.get("target_entity_name", "").lower()
+            f_name = upd.get("field_name", "").lower()
+            new_opts = upd.get("add_options", [])
+            for ent in entities_list:
+                if not t_ent or ent["entity_name"].lower() == t_ent:
+                    for fld in ent["fields"]:
+                        if fld["name"].lower() == f_name or (not f_name and fld.get("field_type") == "select"):
+                            opts = list(fld.get("options") or [])
+                            for opt in new_opts:
+                                if opt not in opts:
+                                    opts.append(opt)
+                                    changed = True
+                            fld["options"] = opts
+        bp["custom_entities"] = entities_list
+
     # 3. Live App Customizer: Kreiranje potpuno nove evidencije/tabele u levom meniju
     if ai_result.get("create_entity"):
         ce = ai_result["create_entity"]
@@ -429,3 +448,4 @@ async def chat_with_supervisor(
         **ai_result,
         "updated_blueprint": current_tenant.blueprint_json
     }
+
