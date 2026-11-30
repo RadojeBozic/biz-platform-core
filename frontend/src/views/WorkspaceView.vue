@@ -11,6 +11,15 @@ const formValues = ref({})
 const records = ref([])
 const isSavingRecord = ref(false)
 
+// Super-Agent Komandni Centar
+const supervisorPrompt = ref('')
+const isSupervisorBusy = ref(false)
+const supervisorReply = ref('')
+
+// Rezultat Sub-Agenata (Provizija + SEF + Vaučer)
+const activeWorkflowResult = ref(null)
+const commissionRate = ref(12)
+
 const currentEntity = computed(() => {
   if (!workspace.value?.blueprint?.custom_entities?.length) return null
   return workspace.value.blueprint.custom_entities[activeEntityIndex.value] || workspace.value.blueprint.custom_entities[0]
@@ -72,6 +81,46 @@ async function saveRecord() {
   }
 }
 
+async function runAgentsOnRecord(recordId) {
+  const res = await fetch(API_BASE + '/agents/execute-record', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({
+      record_id: recordId,
+      commission_rate: Number(commissionRate.value) || 12
+    })
+  })
+  if (res.ok) {
+    activeWorkflowResult.value = await res.json()
+  }
+}
+
+async function sendToSupervisor() {
+  if (!supervisorPrompt.value.trim()) return
+  isSupervisorBusy.value = true
+  supervisorReply.value = ''
+  try {
+    const res = await fetch(API_BASE + '/agents/supervisor', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ message: supervisorPrompt.value })
+    })
+    if (res.ok) {
+      const data = await res.json()
+      supervisorReply.value = data.reply
+      if (data.updated_blueprint) {
+        workspace.value.blueprint = data.updated_blueprint
+      }
+      if (data.workflow_output) {
+        activeWorkflowResult.value = data.workflow_output
+      }
+      supervisorPrompt.value = ''
+    }
+  } finally {
+    isSupervisorBusy.value = false
+  }
+}
+
 watch(activeEntityIndex, () => {
   formValues.value = {}
   fetchRecords()
@@ -83,7 +132,7 @@ onMounted(loadWorkspace)
 <template>
   <div v-if="workspace" class="min-h-screen bg-slate-950 text-slate-100 flex">
     <!-- Levi meni: Navigacija isključivo za ovu firmu -->
-    <aside class="w-68 border-r border-slate-800 bg-slate-900/70 flex flex-col justify-between p-5">
+    <aside class="w-72 border-r border-slate-800 bg-slate-900/70 flex flex-col justify-between p-5 shrink-0">
       <div class="space-y-6">
         <div class="border-b border-slate-800 pb-4">
           <div class="text-xs font-medium text-indigo-400 uppercase tracking-wider">
@@ -109,21 +158,10 @@ onMounted(loadWorkspace)
         </div>
 
         <div>
-          <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-2">Aktivni moduli</div>
-          <div class="flex flex-wrap gap-1.5">
-            <span
-              v-for="mod in workspace.blueprint.active_modules"
-              :key="mod"
-              class="text-[11px] bg-slate-800 text-slate-300 border border-slate-700 px-2 py-0.5 rounded"
-            >
-              {{ mod }}
-            </span>
+          <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-2">
+            Tvoji AI Sub-Agenti ({{ workspace.blueprint.enabled_agents.length }})
           </div>
-        </div>
-
-        <div>
-          <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-2">Tvoji AI Asistenti</div>
-          <div class="space-y-2">
+          <div class="space-y-2 max-h-72 overflow-y-auto pr-1">
             <div
               v-for="ag in workspace.blueprint.enabled_agents"
               :key="ag.agent_code"
@@ -145,87 +183,174 @@ onMounted(loadWorkspace)
     </aside>
 
     <!-- Glavni radni prostor firme -->
-    <main class="flex-1 p-8 max-w-6xl" v-if="currentEntity">
-      <div class="mb-6">
-        <h2 class="text-2xl font-bold text-white">{{ currentEntity.plural_label }}</h2>
-        <p class="text-xs text-slate-400 mt-1">Upravljanje podacima i evidencijom za {{ workspace.company_name }}</p>
-      </div>
-
-      <form @submit.prevent="saveRecord" class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-8 bg-slate-900 p-5 rounded-xl border border-slate-800">
-        <div v-for="field in currentEntity.fields" :key="field.name">
-          <label class="block text-xs text-slate-300 mb-1">
-            {{ field.label }} <span v-if="field.required" class="text-rose-400">*</span>
-          </label>
-
-          <select
-            v-if="field.field_type === 'select'"
-            v-model="formValues[field.name]"
-            :required="field.required"
-            class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          >
-            <option value="" disabled>Izaberi...</option>
-            <option v-for="opt in field.options" :key="opt" :value="opt">{{ opt }}</option>
-          </select>
-
-          <input
-            v-else-if="field.field_type === 'number' || field.field_type === 'currency'"
-            v-model.number="formValues[field.name]"
-            type="number"
-            step="any"
-            :required="field.required"
-            class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          />
-
-          <input
-            v-else-if="field.field_type === 'date'"
-            v-model="formValues[field.name]"
-            type="date"
-            :required="field.required"
-            class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          />
-
-          <input
-            v-else
-            v-model="formValues[field.name]"
-            type="text"
-            :required="field.required"
-            class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          />
+    <main class="flex-1 p-8 max-w-6xl space-y-6" v-if="currentEntity">
+      <!-- SUPER-AGENT KOMANDNI CENTAR -->
+      <section class="bg-gradient-to-r from-indigo-950/60 via-slate-900 to-slate-900 border border-indigo-500/30 rounded-2xl p-5 shadow-lg">
+        <div class="flex items-center justify-between mb-2">
+          <div class="flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
+            <h2 class="text-sm font-bold text-white">Super-Agent Orkestrator ({{ workspace.company_name }})</h2>
+          </div>
+          <div class="flex items-center gap-2 text-xs text-slate-400">
+            <span>Podrazumevana provizija (%):</span>
+            <input
+              v-model.number="commissionRate"
+              type="number"
+              step="0.5"
+              class="w-16 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-white text-xs"
+            />
+          </div>
         </div>
+        <p class="text-xs text-slate-400 mb-3">
+          Zadaj komandu za obračun provizije, SEF fakturisanje ili zatraži kreiranje novog specijalizovanog sub-agenta (npr. „Napravi agenta za praćenje druge rate putnika 15 dana pre polaska”).
+        </p>
 
-        <div class="md:col-span-2 flex justify-end pt-2">
+        <form @submit.prevent="sendToSupervisor" class="flex gap-3">
+          <input
+            v-model="supervisorPrompt"
+            type="text"
+            placeholder="Unesi zadatak za Super-Agenta..."
+            class="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-white focus:border-indigo-500 focus:outline-none"
+          />
           <button
             type="submit"
-            :disabled="isSavingRecord"
-            class="bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium px-5 py-2.5 rounded-lg cursor-pointer"
+            :disabled="isSupervisorBusy"
+            class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-sm font-semibold px-5 py-2.5 rounded-xl cursor-pointer shrink-0"
           >
-            {{ isSavingRecord ? 'Čuvanje...' : '+ Dodaj u ' + currentEntity.plural_label }}
+            {{ isSupervisorBusy ? 'Orkestriranje...' : 'Izvrši komandu' }}
           </button>
-        </div>
-      </form>
+        </form>
 
-      <div class="bg-slate-900 border border-slate-800 rounded-xl p-5">
-        <h3 class="text-sm font-semibold text-slate-300 mb-3">Sačuvani zapisi ({{ records.length }})</h3>
-        <div v-if="!records.length" class="text-xs text-slate-500 border border-dashed border-slate-800 rounded-lg p-6 text-center">
-          Još uvek nema unetih zapisa za {{ currentEntity.plural_label }}.
+        <div v-if="supervisorReply" class="mt-3 bg-slate-950/90 border border-indigo-500/30 rounded-xl p-3.5 text-xs text-slate-200 leading-relaxed">
+          <span class="font-semibold text-indigo-400">Super-Agent: </span>{{ supervisorReply }}
         </div>
-        <div v-else class="overflow-x-auto border border-slate-800 rounded-lg">
-          <table class="w-full text-left text-xs">
-            <thead class="bg-slate-950 text-slate-400 border-b border-slate-800">
-              <tr>
-                <th v-for="field in currentEntity.fields" :key="field.name" class="px-4 py-3 font-medium">
-                  {{ field.label }}
-                </th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-800">
-              <tr v-for="rec in records" :key="rec.id" class="hover:bg-slate-800/40">
-                <td v-for="field in currentEntity.fields" :key="field.name" class="px-4 py-3 text-slate-200">
-                  {{ rec.data[field.name] ?? '-' }}
-                </td>
-              </tr>
-            </tbody>
-          </table>
+      </section>
+
+      <!-- REZULTAT SUB-AGENATA (Provizija + SEF e-Faktura + Putnički Vaučer) -->
+      <section v-if="activeWorkflowResult" class="bg-slate-900 border border-emerald-500/40 rounded-2xl p-6 space-y-4">
+        <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+          <h3 class="text-base font-bold text-emerald-400">Izveštaj Sub-Agenata za izabrani aranžman</h3>
+          <button @click="activeWorkflowResult = null" class="text-xs text-slate-400 hover:text-white cursor-pointer">Zatvori &times;</button>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <!-- 1. Obračun provizije -->
+          <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 text-xs space-y-1.5">
+            <div class="font-bold text-indigo-400 uppercase tracking-wider mb-2">1. Obračun Subagentske Provizije</div>
+            <div>Bruto cena aranžmana: <span class="font-semibold text-white">{{ activeWorkflowResult.commission_report.bruto_cena_aranzmana }}</span></div>
+            <div>Stopa provizije: <span class="font-semibold text-white">{{ activeWorkflowResult.commission_report.stopa_provizije_procenat }}%</span></div>
+            <div>Zarada agencije: <span class="font-bold text-emerald-400">{{ activeWorkflowResult.commission_report.zarada_subagenta }}</span></div>
+            <div>Neto uplata turoperatoru: <span class="font-semibold text-white">{{ activeWorkflowResult.commission_report.neto_uplata_turoperatoru }}</span></div>
+            <p class="text-[11px] text-slate-500 pt-1">{{ activeWorkflowResult.commission_report.poreska_napomena }}</p>
+          </div>
+
+          <!-- 2. SEF e-Faktura nacrt -->
+          <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 text-xs space-y-1.5">
+            <div class="font-bold text-indigo-400 uppercase tracking-wider mb-2">2. Nacrt SEF e-Fakture</div>
+            <div>Broj fakture: <span class="font-semibold text-white">{{ activeWorkflowResult.sef_invoice_draft.broj_fakture }}</span></div>
+            <div>Stavka: <span class="text-slate-300">{{ activeWorkflowResult.sef_invoice_draft.stavka }}</span></div>
+            <div>Iznos za fakturisanje: <span class="font-bold text-emerald-400">{{ activeWorkflowResult.sef_invoice_draft.iznos_za_naplatu }}</span></div>
+            <div>Status: <span class="bg-emerald-500/10 text-emerald-300 px-2 py-0.5 rounded">{{ activeWorkflowResult.sef_invoice_draft.status }}</span></div>
+          </div>
+        </div>
+
+        <!-- 3. Putnički vaučer -->
+        <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 text-xs">
+          <div class="font-bold text-indigo-400 uppercase tracking-wider mb-2">3. Putnički Vaučer / Potvrda o putovanju</div>
+          <pre class="whitespace-pre-wrap font-mono text-slate-300 text-xs leading-relaxed">{{ activeWorkflowResult.travel_voucher_text }}</pre>
+        </div>
+      </section>
+
+      <!-- FORMA ZA UNOS ARANŽMANA -->
+      <div>
+        <h2 class="text-xl font-bold text-white mb-4">{{ currentEntity.plural_label }}</h2>
+
+        <form @submit.prevent="saveRecord" class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6 bg-slate-900 p-5 rounded-xl border border-slate-800">
+          <div v-for="field in currentEntity.fields" :key="field.name">
+            <label class="block text-xs text-slate-300 mb-1">
+              {{ field.label }} <span v-if="field.required" class="text-rose-400">*</span>
+            </label>
+
+            <select
+              v-if="field.field_type === 'select'"
+              v-model="formValues[field.name]"
+              :required="field.required"
+              class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+            >
+              <option value="" disabled>Izaberi...</option>
+              <option v-for="opt in field.options" :key="opt" :value="opt">{{ opt }}</option>
+            </select>
+
+            <input
+              v-else-if="field.field_type === 'number' || field.field_type === 'currency'"
+              v-model.number="formValues[field.name]"
+              type="number"
+              step="any"
+              :required="field.required"
+              class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+            />
+
+            <input
+              v-else-if="field.field_type === 'date'"
+              v-model="formValues[field.name]"
+              type="date"
+              :required="field.required"
+              class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+            />
+
+            <input
+              v-else
+              v-model="formValues[field.name]"
+              type="text"
+              :required="field.required"
+              class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+            />
+          </div>
+
+          <div class="md:col-span-2 flex justify-end pt-2">
+            <button
+              type="submit"
+              :disabled="isSavingRecord"
+              class="bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium px-5 py-2.5 rounded-lg cursor-pointer"
+            >
+              {{ isSavingRecord ? 'Čuvanje...' : '+ Dodaj u ' + currentEntity.plural_label }}
+            </button>
+          </div>
+        </form>
+
+        <!-- TABELA SA AI AKCIJOM PO REDU -->
+        <div class="bg-slate-900 border border-slate-800 rounded-xl p-5">
+          <h3 class="text-sm font-semibold text-slate-300 mb-3">Sačuvani zapisi ({{ records.length }})</h3>
+          <div v-if="!records.length" class="text-xs text-slate-500 border border-dashed border-slate-800 rounded-lg p-6 text-center">
+            Još uvek nema unetih zapisa za {{ currentEntity.plural_label }}.
+          </div>
+          <div v-else class="overflow-x-auto border border-slate-800 rounded-lg">
+            <table class="w-full text-left text-xs">
+              <thead class="bg-slate-950 text-slate-400 border-b border-slate-800">
+                <tr>
+                  <th v-for="field in currentEntity.fields" :key="field.name" class="px-4 py-3 font-medium">
+                    {{ field.label }}
+                  </th>
+                  <th class="px-4 py-3 font-medium text-right">AI Akcije</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-800">
+                <tr v-for="rec in records" :key="rec.id" class="hover:bg-slate-800/40">
+                  <td v-for="field in currentEntity.fields" :key="field.name" class="px-4 py-3 text-slate-200">
+                    {{ rec.data[field.name] ?? '-' }}
+                  </td>
+                  <td class="px-4 py-3 text-right">
+                    <button
+                      @click="runAgentsOnRecord(rec.id)"
+                      class="bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/40 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
+                    >
+                      Obradi (Provizija + SEF + Vaučer)
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </main>

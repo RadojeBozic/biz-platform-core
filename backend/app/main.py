@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.orm.attributes import flag_modified
 
 from backend.app.core.database import engine, Base, get_db
 from backend.app.core.security import (
@@ -17,6 +18,7 @@ from backend.app.core.security import (
 from backend.app.models.tenant import Tenant, User, DynamicRecord
 from backend.app.schemas.blueprint import TenantBlueprint
 from agents.architect_agent.generator import generate_tenant_blueprint
+from agents.travel_suite.supervisor import run_record_workflow, ask_supervisor
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -26,8 +28,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Biz Platform Core API",
-    description="Multi-tenant B2B SaaS Meta-Generator sa izolovanim klijentskim okruženjima",
-    version="0.2.0",
+    description="Multi-tenant B2B SaaS Meta-Generator sa hijerarhijom AI agenata",
+    version="0.3.0",
     lifespan=lifespan
 )
 
@@ -70,6 +72,13 @@ class DynamicRecordResponse(BaseModel):
     id: UUID
     entity_name: str
     data: Dict[str, Any]
+
+class ExecuteWorkflowRequest(BaseModel):
+    record_id: UUID
+    commission_rate: float = 12.0
+
+class SupervisorChatRequest(BaseModel):
+    message: str
 
 @app.post("/api/v1/auth/register-tenant", response_model=AuthTenantResponse)
 async def register_tenant(
@@ -182,3 +191,62 @@ async def list_dynamic_records(
         )
         for r in records
     ]
+
+@app.post("/api/v1/agents/execute-record")
+async def execute_agents_on_record(
+    payload: ExecuteWorkflowRequest,
+    current_tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(DynamicRecord).where(
+            DynamicRecord.id == payload.record_id,
+            DynamicRecord.tenant_id == current_tenant.id
+        )
+    )
+    record = result.scalar_one_or_none()
+    if not record:
+        raise HTTPException(status_code=404, detail="Zapis nije pronađen.")
+
+    return run_record_workflow(
+        company_name=current_tenant.company_name,
+        pib=current_tenant.pib,
+        record_data=record.data,
+        commission_rate=payload.commission_rate
+    )
+
+@app.post("/api/v1/agents/supervisor")
+async def chat_with_supervisor(
+    payload: SupervisorChatRequest,
+    current_tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db)
+):
+    rec_res = await db.execute(
+        select(DynamicRecord)
+        .where(DynamicRecord.tenant_id == current_tenant.id)
+        .order_by(DynamicRecord.created_at.desc())
+    )
+    records_data = [r.data for r in rec_res.scalars().all()]
+
+    ai_result = ask_supervisor(
+        company_name=current_tenant.company_name,
+        pib=current_tenant.pib,
+        blueprint_dict=current_tenant.blueprint_json,
+        records=records_data,
+        user_message=payload.message
+    )
+
+    if ai_result.get("new_subagent"):
+        bp = dict(current_tenant.blueprint_json)
+        agents_list = list(bp.get("enabled_agents", []))
+        agents_list.append(ai_result["new_subagent"])
+        bp["enabled_agents"] = agents_list
+        current_tenant.blueprint_json = bp
+        flag_modified(current_tenant, "blueprint_json")
+        await db.commit()
+        await db.refresh(current_tenant)
+
+    return {
+        **ai_result,
+        "updated_blueprint": current_tenant.blueprint_json
+    }
