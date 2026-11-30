@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Node / Vue
+node_modules/
+dist/
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
