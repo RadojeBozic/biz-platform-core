@@ -1,14 +1,20 @@
 ﻿from contextlib import asynccontextmanager
 from typing import Any, Dict, List
 from uuid import UUID
-from fastapi import FastAPI, Depends, HTTPException, Header
+from fastapi import FastAPI, Depends, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, EmailStr
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from backend.app.core.database import engine, Base, get_db
-from backend.app.models.tenant import Tenant, DynamicRecord
+from backend.app.core.security import (
+    hash_password,
+    verify_password,
+    create_access_token,
+    get_current_tenant,
+)
+from backend.app.models.tenant import Tenant, User, DynamicRecord
 from backend.app.schemas.blueprint import TenantBlueprint
 from agents.architect_agent.generator import generate_tenant_blueprint
 
@@ -20,8 +26,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Biz Platform Core API",
-    description="Multi-tenant B2B SaaS Meta-Generator sa AI agentima",
-    version="0.1.0",
+    description="Multi-tenant B2B SaaS Meta-Generator sa izolovanim klijentskim okruženjima",
+    version="0.2.0",
     lifespan=lifespan
 )
 
@@ -36,11 +42,25 @@ app.add_middleware(
 class OnboardingRequest(BaseModel):
     company_name: str
     pib: str | None = None
+    email: EmailStr
+    password: str
     activity_description: str
 
-class OnboardingResponse(BaseModel):
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str
+
+class AuthTenantResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
     tenant_id: UUID
     company_name: str
+    blueprint: TenantBlueprint
+
+class TenantWorkspaceResponse(BaseModel):
+    tenant_id: UUID
+    company_name: str
+    pib: str | None
     blueprint: TenantBlueprint
 
 class DynamicRecordCreate(BaseModel):
@@ -48,17 +68,20 @@ class DynamicRecordCreate(BaseModel):
 
 class DynamicRecordResponse(BaseModel):
     id: UUID
-    tenant_id: UUID
     entity_name: str
     data: Dict[str, Any]
 
-@app.post("/api/v1/onboarding/generate", response_model=OnboardingResponse)
-async def create_tenant_from_description(
+@app.post("/api/v1/auth/register-tenant", response_model=AuthTenantResponse)
+async def register_tenant(
     payload: OnboardingRequest,
     db: AsyncSession = Depends(get_db)
 ):
+    existing = await db.execute(select(User).where(User.email == payload.email))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Korisnik sa ovim email-om već postoji.")
+
     blueprint = generate_tenant_blueprint(payload.activity_description)
-    
+
     new_tenant = Tenant(
         company_name=payload.company_name,
         pib=payload.pib,
@@ -67,37 +90,66 @@ async def create_tenant_from_description(
         blueprint_json=blueprint.model_dump()
     )
     db.add(new_tenant)
+    await db.flush()
+
+    new_user = User(
+        tenant_id=new_tenant.id,
+        email=payload.email,
+        hashed_password=hash_password(payload.password),
+        role="owner"
+    )
+    db.add(new_user)
     await db.commit()
     await db.refresh(new_tenant)
-    
-    return OnboardingResponse(
+    await db.refresh(new_user)
+
+    token = create_access_token(user_id=new_user.id, tenant_id=new_tenant.id)
+    return AuthTenantResponse(
+        access_token=token,
         tenant_id=new_tenant.id,
         company_name=new_tenant.company_name,
         blueprint=blueprint
     )
 
-@app.get("/api/v1/tenants", response_model=List[OnboardingResponse])
-async def list_tenants(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Tenant).order_by(Tenant.created_at.desc()))
-    tenants = result.scalars().all()
-    return [
-        OnboardingResponse(
-            tenant_id=t.id,
-            company_name=t.company_name,
-            blueprint=TenantBlueprint.model_validate(t.blueprint_json)
-        )
-        for t in tenants
-    ]
+@app.post("/api/v1/auth/login", response_model=AuthTenantResponse)
+async def login_tenant(
+    payload: LoginRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(select(User).where(User.email == payload.email))
+    user = result.scalar_one_or_none()
+    if not user or not verify_password(payload.password, user.hashed_password):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Pogrešan email ili lozinka.")
+
+    tenant_res = await db.execute(select(Tenant).where(Tenant.id == user.tenant_id))
+    tenant = tenant_res.scalar_one()
+
+    token = create_access_token(user_id=user.id, tenant_id=tenant.id)
+    return AuthTenantResponse(
+        access_token=token,
+        tenant_id=tenant.id,
+        company_name=tenant.company_name,
+        blueprint=TenantBlueprint.model_validate(tenant.blueprint_json)
+    )
+
+@app.get("/api/v1/workspace/me", response_model=TenantWorkspaceResponse)
+async def get_my_workspace(current_tenant: Tenant = Depends(get_current_tenant)):
+    return TenantWorkspaceResponse(
+        tenant_id=current_tenant.id,
+        company_name=current_tenant.company_name,
+        pib=current_tenant.pib,
+        blueprint=TenantBlueprint.model_validate(current_tenant.blueprint_json)
+    )
 
 @app.post("/api/v1/records/{entity_name}", response_model=DynamicRecordResponse)
 async def create_dynamic_record(
     entity_name: str,
     payload: DynamicRecordCreate,
-    x_tenant_id: UUID = Header(..., description="ID firme (Tenant-a)"),
+    current_tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db)
 ):
     record = DynamicRecord(
-        tenant_id=x_tenant_id,
+        tenant_id=current_tenant.id,
         entity_name=entity_name,
         data=payload.data
     )
@@ -106,7 +158,6 @@ async def create_dynamic_record(
     await db.refresh(record)
     return DynamicRecordResponse(
         id=record.id,
-        tenant_id=record.tenant_id,
         entity_name=record.entity_name,
         data=record.data
     )
@@ -114,19 +165,18 @@ async def create_dynamic_record(
 @app.get("/api/v1/records/{entity_name}", response_model=List[DynamicRecordResponse])
 async def list_dynamic_records(
     entity_name: str,
-    x_tenant_id: UUID = Header(..., description="ID firme (Tenant-a)"),
+    current_tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db)
 ):
     result = await db.execute(
         select(DynamicRecord)
-        .where(DynamicRecord.tenant_id == x_tenant_id, DynamicRecord.entity_name == entity_name)
+        .where(DynamicRecord.tenant_id == current_tenant.id, DynamicRecord.entity_name == entity_name)
         .order_by(DynamicRecord.created_at.desc())
     )
     records = result.scalars().all()
     return [
         DynamicRecordResponse(
             id=r.id,
-            tenant_id=r.tenant_id,
             entity_name=r.entity_name,
             data=r.data
         )
