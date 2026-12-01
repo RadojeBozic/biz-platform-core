@@ -9,6 +9,7 @@ const workspace = ref(null)
 const activeTab = ref('entity')
 const activeEntityIndex = ref(0)
 const formValues = ref({})
+const editingRecordId = ref(null)
 const records = ref([])
 const isSavingRecord = ref(false)
 const isUploadingFile = ref(false)
@@ -55,6 +56,17 @@ function logout() {
 function selectEntity(idx) {
   activeTab.value = 'entity'
   activeEntityIndex.value = idx
+}
+
+function startEditRecord(rec) {
+  editingRecordId.value = rec.id
+  formValues.value = { ...rec.data }
+  window.scrollTo({ top: 180, behavior: 'smooth' })
+}
+
+function cancelEditRecord() {
+  editingRecordId.value = null
+  formValues.value = {}
 }
 
 async function loadWorkspace() {
@@ -112,12 +124,18 @@ async function saveRecord() {
   if (!currentEntity.value) return
   isSavingRecord.value = true
   try {
-    const res = await fetch(API_BASE + '/records/' + currentEntity.value.entity_name, {
-      method: 'POST',
+    const isEditing = Boolean(editingRecordId.value)
+    const url = isEditing
+      ? `${API_BASE}/records/item/${editingRecordId.value}`
+      : `${API_BASE}/records/${currentEntity.value.entity_name}`
+
+    const res = await fetch(url, {
+      method: isEditing ? 'PUT' : 'POST',
       headers: authHeaders(),
       body: JSON.stringify({ data: { ...formValues.value } })
     })
     if (res.ok) {
+      editingRecordId.value = null
       formValues.value = {}
       await fetchRecords()
     }
@@ -133,6 +151,9 @@ async function deleteRecord(recordId) {
     headers: authHeaders()
   })
   if (res.ok) {
+    if (editingRecordId.value === recordId) {
+      cancelEditRecord()
+    }
     await fetchRecords()
   }
 }
@@ -252,6 +273,7 @@ async function sendToWebDesigner(customMessage = null) {
 }
 
 watch(activeEntityIndex, () => {
+  editingRecordId.value = null
   formValues.value = {}
   fetchRecords()
 })
@@ -526,11 +548,20 @@ onMounted(loadWorkspace)
           </div>
         </section>
 
-        <!-- FORMA ZA UNOS + UPLOAD FOTOGRAFIJA I DOKUMENATA -->
+        <!-- FORMA ZA UNOS I IZMENU -->
         <div>
-          <h2 class="text-xl font-bold text-white mb-4">{{ currentEntity.plural_label }}</h2>
+          <div class="flex items-center justify-between mb-4">
+            <h2 class="text-xl font-bold text-white">{{ currentEntity.plural_label }}</h2>
+            <span v-if="editingRecordId" class="bg-amber-500/20 text-amber-300 border border-amber-500/40 px-3 py-1 rounded-full text-xs font-semibold">
+              Režim izmene zapisa
+            </span>
+          </div>
 
-          <form @submit.prevent="saveRecord" class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6 bg-slate-900 p-5 rounded-xl border border-slate-800">
+          <form
+            @submit.prevent="saveRecord"
+            :class="editingRecordId ? 'border-amber-500/60' : 'border-slate-800'"
+            class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6 bg-slate-900 p-5 rounded-xl border transition"
+          >
             <div v-for="field in currentEntity.fields" :key="field.name">
               <label class="block text-xs text-slate-300 mb-1">
                 {{ field.label }} <span v-if="field.required" class="text-rose-400">*</span>
@@ -581,8 +612,9 @@ onMounted(loadWorkspace)
                 @change="handleFileUpload($event, 'cover_image_url')"
                 class="text-xs text-slate-400 file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-sky-600/20 file:text-sky-300 hover:file:bg-sky-600/30"
               />
-              <div v-if="formValues.cover_image_url" class="text-[11px] text-emerald-400 mt-1">
-                Otpremljeno: {{ formValues.cover_image_url_name }}
+              <div v-if="formValues.cover_image_url" class="text-[11px] text-emerald-400 mt-1 flex items-center justify-between">
+                <span>Slika aktivna: {{ formValues.cover_image_url_name || 'otpremljeno' }}</span>
+                <button type="button" @click="delete formValues.cover_image_url" class="text-rose-400 underline cursor-pointer">Ukloni</button>
               </div>
             </div>
 
@@ -594,23 +626,33 @@ onMounted(loadWorkspace)
                 @change="handleFileUpload($event, 'attachment_url')"
                 class="text-xs text-slate-400 file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-indigo-600/20 file:text-indigo-300 hover:file:bg-indigo-600/30"
               />
-              <div v-if="formValues.attachment_url" class="text-[11px] text-emerald-400 mt-1">
-                Otpremljeno: {{ formValues.attachment_url_name }}
+              <div v-if="formValues.attachment_url" class="text-[11px] text-emerald-400 mt-1 flex items-center justify-between">
+                <span>Dokument aktivan: {{ formValues.attachment_url_name || 'otpremljeno' }}</span>
+                <button type="button" @click="delete formValues.attachment_url" class="text-rose-400 underline cursor-pointer">Ukloni</button>
               </div>
             </div>
 
-            <div class="md:col-span-2 flex justify-end pt-2">
+            <div class="md:col-span-2 flex justify-end gap-3 pt-2">
+              <button
+                v-if="editingRecordId"
+                type="button"
+                @click="cancelEditRecord"
+                class="border border-slate-700 hover:bg-slate-800 text-slate-300 text-sm font-medium px-4 py-2.5 rounded-lg cursor-pointer"
+              >
+                Otkaži izmenu
+              </button>
               <button
                 type="submit"
                 :disabled="isSavingRecord || isUploadingFile"
-                class="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-medium px-5 py-2.5 rounded-lg cursor-pointer"
+                :class="editingRecordId ? 'bg-amber-600 hover:bg-amber-500' : 'bg-emerald-600 hover:bg-emerald-500'"
+                class="disabled:opacity-50 text-white text-sm font-medium px-5 py-2.5 rounded-lg cursor-pointer"
               >
-                {{ isUploadingFile ? 'Otpremanje fajla...' : (isSavingRecord ? 'Čuvanje...' : '+ Dodaj u ' + currentEntity.plural_label) }}
+                {{ isUploadingFile ? 'Otpremanje fajla...' : (isSavingRecord ? 'Čuvanje...' : (editingRecordId ? 'Sačuvaj izmene' : '+ Dodaj u ' + currentEntity.plural_label)) }}
               </button>
             </div>
           </form>
 
-          <!-- TABELA SA PRILOZIMA, AI OBRADOM I BRISANJEM -->
+          <!-- TABELA SA PRILOZIMA, AI OBRADOM, IZMENOM I BRISANJEM -->
           <div class="bg-slate-900 border border-slate-800 rounded-xl p-5">
             <h3 class="text-sm font-semibold text-slate-300 mb-3">Sačuvani zapisi ({{ records.length }})</h3>
             <div v-if="!records.length" class="text-xs text-slate-500 border border-dashed border-slate-800 rounded-lg p-6 text-center">
@@ -628,7 +670,11 @@ onMounted(loadWorkspace)
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-800">
-                  <tr v-for="rec in records" :key="rec.id" class="hover:bg-slate-800/40">
+                  <tr
+                    v-for="rec in records"
+                    :key="rec.id"
+                    :class="editingRecordId === rec.id ? 'bg-amber-500/10' : 'hover:bg-slate-800/40'"
+                  >
                     <td class="px-3 py-2.5">
                       <div class="flex items-center gap-2">
                         <img
@@ -656,6 +702,12 @@ onMounted(loadWorkspace)
                         class="bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/40 px-2.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
                       >
                         AI Obrada
+                      </button>
+                      <button
+                        @click="startEditRecord(rec)"
+                        class="bg-amber-500/15 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border border-amber-500/40 px-2.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer"
+                      >
+                        Izmeni
                       </button>
                       <button
                         @click="deleteRecord(rec.id)"

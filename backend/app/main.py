@@ -317,6 +317,33 @@ async def list_dynamic_records(
         for r in records
     ]
 
+@app.put("/api/v1/records/item/{record_id}", response_model=DynamicRecordResponse)
+async def update_dynamic_record(
+    record_id: UUID,
+    payload: DynamicRecordCreate,
+    current_tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(DynamicRecord).where(
+            DynamicRecord.id == record_id,
+            DynamicRecord.tenant_id == current_tenant.id
+        )
+    )
+    record = result.scalar_one_or_none()
+    if not record:
+        raise HTTPException(status_code=404, detail="Zapis nije pronađen.")
+
+    record.data = payload.data
+    flag_modified(record, "data")
+    await db.commit()
+    await db.refresh(record)
+    return DynamicRecordResponse(
+        id=record.id,
+        entity_name=record.entity_name,
+        data=record.data
+    )
+
 @app.delete("/api/v1/records/item/{record_id}")
 async def delete_dynamic_record(
     record_id: UUID,
@@ -679,3 +706,4 @@ async def submit_public_booking(
     db.add(passenger_record)
     await db.commit()
     return {"status": "ok", "message": "Vaša rezervacija je uspešno evidentirana u sistemu agencije."}
+
