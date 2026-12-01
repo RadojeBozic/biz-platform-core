@@ -24,7 +24,7 @@ async function handleLogin() {
       throw new Error(data.detail || 'Neuspešna prijava.')
     }
     localStorage.setItem('biz_token', data.access_token)
-    router.push('/app')
+    localStorage.setItem('biz_role', data.role || 'owner'); router.push(data.role === 'superadmin' ? '/admin' : '/app')
   } catch (e) {
     errorMsg.value = e.message
   } finally {
@@ -73,10 +73,12 @@ async function handleLogin() {
       </p>
 
       <div class="mt-6 pt-4 border-t border-slate-800 text-center">
-        <router-link to="/" class="text-xs text-slate-400 hover:text-indigo-400">
+        <router-link to="/register" class="text-xs text-slate-400 hover:text-indigo-400">
           Nemaš još aplikaciju za svoju firmu? Kreiraj je ovde &rarr;
         </router-link>
       </div>
     </div>
   </div>
 </template>
+
+

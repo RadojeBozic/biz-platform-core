@@ -126,6 +126,7 @@ class AuthTenantResponse(BaseModel):
     tenant_id: UUID
     slug: str
     company_name: str
+    role: str = "owner"
     blueprint: TenantBlueprint
 
 class TenantWorkspaceResponse(BaseModel):
@@ -227,6 +228,7 @@ async def login_tenant(
         tenant_id=tenant.id,
         slug=tenant.slug,
         company_name=tenant.company_name,
+        role=user.role,
         blueprint=bp
     )
 
@@ -706,4 +708,53 @@ async def submit_public_booking(
     db.add(passenger_record)
     await db.commit()
     return {"status": "ok", "message": "Vaša rezervacija je uspešno evidentirana u sistemu agencije."}
+
+
+
+# --- PLATFORM ADMIN ENDPOINTI (EVIDENCIJA REGISTROVANIH KORISNIKA I FIRMI) ---
+
+@app.get("/api/v1/admin/overview")
+async def get_admin_overview(
+    current_tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db)
+):
+    user_res = await db.execute(select(User).where(User.tenant_id == current_tenant.id))
+    current_user = user_res.scalars().first()
+    admin_email_env = os.getenv("PLATFORM_ADMIN_EMAIL", "").strip().lower()
+
+    is_platform_admin = bool(
+        current_user and (
+            current_user.role == "superadmin"
+            or (admin_email_env and current_user.email.lower() == admin_email_env)
+        )
+    )
+    if not is_platform_admin:
+        raise HTTPException(status_code=403, detail="Pristup dozvoljen samo administratoru Express-Web platforme.")
+
+    tenants_res = await db.execute(select(Tenant).order_by(Tenant.created_at.desc()))
+    all_tenants = tenants_res.scalars().all()
+
+    items = []
+    for t in all_tenants:
+        u_res = await db.execute(select(User).where(User.tenant_id == t.id))
+        owner = u_res.scalars().first()
+        rec_res = await db.execute(select(DynamicRecord).where(DynamicRecord.tenant_id == t.id))
+        rec_count = len(rec_res.scalars().all())
+        items.append({
+            "tenant_id": str(t.id),
+            "company_name": t.company_name,
+            "slug": t.slug,
+            "pib": t.pib or "-",
+            "industry_code": t.industry_code,
+            "owner_email": owner.email if owner else "-",
+            "role": owner.role if owner else "owner",
+            "records_count": rec_count,
+            "created_at": t.created_at.strftime("%d.%m.%Y. %H:%M") if t.created_at else "-"
+        })
+
+    return {
+        "total_tenants": len(items),
+        "tenants": items
+    }
+
 

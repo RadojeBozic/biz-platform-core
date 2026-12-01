@@ -14,6 +14,7 @@ const records = ref([])
 const availableArrangements = ref([])
 const isSavingRecord = ref(false)
 const isUploadingFile = ref(false)
+const isUserMenuOpen = ref(false)
 
 // Super-Agent Komandni Centar
 const supervisorPrompt = ref('')
@@ -57,7 +58,7 @@ function authHeaders() {
 
 function logout() {
   localStorage.removeItem('biz_token')
-  router.push('/login')
+  router.push('/')
 }
 
 function selectEntity(idx) {
@@ -100,7 +101,7 @@ function cancelEditRecord() {
 async function loadWorkspace() {
   const token = localStorage.getItem('biz_token')
   if (!token) {
-    router.push('/login')
+    router.push('/')
     return
   }
   const res = await fetch(API_BASE + '/workspace/me', { headers: authHeaders() })
@@ -409,6 +410,53 @@ onMounted(loadWorkspace)
 
     <!-- Glavni radni prostor firme -->
     <main class="flex-1 p-8 max-w-6xl space-y-6">
+      <div class="flex items-center justify-between border-b border-slate-800/80 pb-4">
+        <div class="text-xs text-slate-400">
+          Express-Web Poslovna Platforma &bull; <span class="text-slate-200 font-medium">{{ workspace.company_name }}</span>
+        </div>
+
+        <div class="relative">
+          <button
+            @click="isUserMenuOpen = !isUserMenuOpen"
+            class="flex items-center gap-2.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 px-3.5 py-2 rounded-xl text-xs font-semibold text-white cursor-pointer transition"
+          >
+            <span class="w-6 h-6 rounded-full bg-indigo-600 flex items-center justify-center text-[11px] font-bold">
+              {{ workspace.company_name.charAt(0) }}
+            </span>
+            <span>{{ workspace.company_name }}</span>
+            <span class="text-slate-400">&#9662;</span>
+          </button>
+
+          <div
+            v-if="isUserMenuOpen"
+            class="absolute right-0 mt-2 w-60 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl py-1.5 z-50 text-xs"
+          >
+            <router-link
+              to="/"
+              @click="isUserMenuOpen = false"
+              class="block px-4 py-2.5 text-slate-200 hover:bg-slate-800 transition"
+            >
+              &larr; Povratak na javnu stranicu
+            </router-link>
+            <a
+              :href="'/p/' + workspace.slug"
+              target="_blank"
+              @click="isUserMenuOpen = false"
+              class="block px-4 py-2.5 text-sky-300 hover:bg-slate-800 transition"
+            >
+              Javni sajt agencije &nearr;
+            </a>
+
+            <div class="border-t border-slate-800 my-1"></div>
+            <button
+              @click="logout"
+              class="w-full text-left px-4 py-2.5 text-rose-400 hover:bg-slate-800 font-medium cursor-pointer transition"
+            >
+              Odjavi se
+            </button>
+          </div>
+        </div>
+      </div>
       <!-- KARTICA: WEB SAJT STUDIO -->
       <section v-if="activeTab === 'web_studio'" class="space-y-6">
         <div class="bg-gradient-to-r from-sky-950/70 via-slate-900 to-slate-900 border border-sky-500/40 rounded-2xl p-6 shadow-xl space-y-4">
@@ -782,3 +830,6 @@ onMounted(loadWorkspace)
     </main>
   </div>
 </template>
+
+
+

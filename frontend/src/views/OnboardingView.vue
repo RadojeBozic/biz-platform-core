@@ -51,7 +51,7 @@ async function handleRegister() {
           </div>
         </div>
         <router-link to="/login" class="text-sm text-indigo-400 hover:text-indigo-300 font-medium">
-          Već imaš nalog? Prijavi se &rarr;
+          &larr; Nazad na početnu | Prijavi se &rarr;
         </router-link>
       </div>
 
@@ -135,3 +135,4 @@ async function handleRegister() {
     </div>
   </div>
 </template>
+
