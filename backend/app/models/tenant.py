@@ -9,10 +9,12 @@ class Tenant(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     company_name = Column(String(255), nullable=False)
+    slug = Column(String(255), unique=True, nullable=True, index=True)
     pib = Column(String(20), nullable=True)
     activity_description = Column(Text, nullable=False)
     industry_code = Column(String(100), nullable=False)
     blueprint_json = Column(JSONB, nullable=False)
+    website_json = Column(JSONB, nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 class User(Base):

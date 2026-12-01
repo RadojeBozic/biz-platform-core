@@ -29,53 +29,44 @@ class NewSubAgentSpec(BaseModel):
     system_instruction: str = Field(description="Detaljno uputstvo šta ovaj pod-agent radi")
 
 class FieldModificationSpec(BaseModel):
-    target_entity_name: str = Field(description="Tehničko ime postojećeg entiteta u koji se dodaje polje, npr. Aranzman ili Putnik")
-    name: str = Field(description="Tehničko snake_case ime novog polja, npr. ime_turoperatora")
-    label: str = Field(description="Naziv polja u formi na srpskom jeziku, npr. Ime turoperatora")
+    target_entity_name: str = Field(description="Tehničko ime postojećeg entiteta, npr. Aranzman ili Putnik")
+    name: str = Field(description="Tehničko snake_case ime polja, npr. ime_turoperatora")
+    label: str = Field(description="Naziv polja u formi na srpskom jeziku")
     field_type: Literal["text", "number", "date", "select", "currency"] = "text"
     required: bool = False
-    options: List[str] = Field(default_factory=list, description="Opcije ako je field_type='select'")
+    options: List[str] = Field(default_factory=list)
+
+class FieldRemovalSpec(BaseModel):
+    target_entity_name: str = Field(description="Tehničko ime entiteta iz kog se briše polje, npr. Aranzman")
+    field_name_or_label: str = Field(description="Naziv ili tehničko ime polja koje treba obrisati")
 
 class UpdateFieldOptionsSpec(BaseModel):
     target_entity_name: str = Field(description="Tehničko ime entiteta, npr. Aranzman")
-    field_name: str = Field(description="Tehničko ime select polja kome se dodaju opcije, npr. tip_sezone")
-    add_options: List[str] = Field(description="Lista novih opcija koje treba dodati u padajući meni, npr. ['Seoski turizam']")
+    field_name: str = Field(description="Tehničko ime select polja, npr. tip_sezone")
+    add_options: List[str] = Field(description="Lista novih opcija za dodavanje")
 
 class NewEntitySpec(BaseModel):
-    entity_name: str = Field(description="Jednina naziva nove tabele/entiteta bez dijakritika, npr. Turoperator")
-    plural_label: str = Field(description="Naziv kartice u levom meniju na srpskom, npr. Turoperatori")
+    entity_name: str = Field(description="Jednina naziva nove tabele/entiteta bez dijakritika")
+    plural_label: str = Field(description="Naziv kartice u levom meniju na srpskom")
     fields: List[FieldModificationSpec]
 
 class SupervisorDecision(BaseModel):
     reply: str = Field(description="Direktan odgovor vlasniku agencije na srpskom jeziku")
-    create_subagent: Optional[NewSubAgentSpec] = Field(
-        default=None,
-        description="Popuni SAMO ako korisnik traži da kreiraš/dodaš novog AI pod-agenta."
-    )
-    add_fields: List[FieldModificationSpec] = Field(
+    create_subagent: Optional[NewSubAgentSpec] = None
+    add_fields: List[FieldModificationSpec] = Field(default_factory=list)
+    remove_fields: List[FieldRemovalSpec] = Field(
         default_factory=list,
-        description="Popuni ako korisnik traži da dodaš nova polja u postojeću formu/tabelu."
+        description="Popuni ako korisnik traži da obriše/ukloni neko polje ili kolonu iz forme."
     )
-    update_field_options: List[UpdateFieldOptionsSpec] = Field(
-        default_factory=list,
-        description="Popuni ako korisnik traži da proširiš ili dodaš nove opcije u postojeći padajući meni (select polje, npr. Tip sezone / ponuda)."
-    )
-    create_entity: Optional[NewEntitySpec] = Field(
+    delete_entity_name: Optional[str] = Field(
         default=None,
-        description="Popuni ako korisnik traži potpuno novu evidenciju/tabelu u levom meniju."
+        description="Popuni tehničkim imenom entiteta (npr. Turoperator) ako korisnik traži da obriše celu karticu/evidenciju iz menija."
     )
-    run_tools_on_latest_record: bool = Field(
-        default=False,
-        description="Postavi na True ako korisnik traži obračun provizije, SEF fakturu ili vaučer."
-    )
-    run_installment_audit: bool = Field(
-        default=False,
-        description="Postavi na True ako korisnik pita za rate putnika, dugovanja, avanse ili ko kasni sa uplatom."
-    )
-    commission_rate: float = Field(
-        default=12.0,
-        description="Stopa provizije u procentima ako je korisnik pomenuo."
-    )
+    update_field_options: List[UpdateFieldOptionsSpec] = Field(default_factory=list)
+    create_entity: Optional[NewEntitySpec] = None
+    run_tools_on_latest_record: bool = False
+    run_installment_audit: bool = False
+    commission_rate: float = 12.0
 
 def run_record_workflow(
     company_name: str,
@@ -125,22 +116,17 @@ def ask_supervisor(
 
     system_prompt = f"""
 Ti si Super-Agent (Live App Customizer i Direktor operacija) za turističku agenciju "{company_name}".
-Možeš da menjaš strukturu same aplikacije uživo (dodaješ polja, proširuješ opcije u postojećim padajućim menijima ili kreiraš nove evidencije/tabele), kreiraš nove AI pod-agente i pokrećeš operativne alate.
+Možeš da dodaješ I BRIŠEŠ polja, dodaješ I BRIŠEŠ evidencije/tabele, proširuješ opcije u padajućim menijima i kreiraš sub-agente.
 
-Postojeće evidencije, njihova polja i postojeće opcije u padajućim menijima:
+Postojeće evidencije i polja:
 {entities_summary}
 
-Aktivni sub-agenti:
-{blueprint_dict.get("enabled_agents", [])}
-
 Pravila:
-1. Ako vlasnik traži da proširi ponudu/izbor u postojećem padajućem meniju (npr. "Proširi ponudu Letovanje, Zimovanje i na Seoski turizam"), pronađi odgovarajuće select polje (npr. `tip_sezone` u `Aranzman`) i popuni `update_field_options` sa novim opcijama koje još ne postoje u listi.
-2. Ako vlasnik traži da dodaš novo polje/polja u postojeću formu, popuni `add_fields`.
-3. Ako vlasnik traži potpuno novu karticu/evidenciju u meniju, popuni `create_entity`.
-4. Ako vlasnik traži novog AI pod-agenta, popuni `create_subagent`.
-5. Ako vlasnik pita za rate/dugovanja putnika, postavi `run_installment_audit = True`.
-6. Ako vlasnik traži obračun provizije, SEF fakturu ili vaučer, postavi `run_tools_on_latest_record = True`.
-7. U polju `reply` jasno potvrdi šta si tačno izmenio u aplikaciji na srpskom jeziku.
+1. Ako vlasnik traži da obriše/ukloni polje (npr. "Obriši polje Broj ugovora"), popuni `remove_fields`.
+2. Ako vlasnik traži da obriše celu evidenciju/karticu iz menija (npr. "Obriši evidenciju Turoperatori"), popuni `delete_entity_name` tačnim `entity_name` iz liste.
+3. Ako vlasnik traži da doda polje, popuni `add_fields`. Ako traži novu evidenciju, popuni `create_entity`.
+4. Ako vlasnik traži proširenje opcija u padajućem meniju, popuni `update_field_options`.
+5. U `reply` jasno potvrdi šta je izmenjeno ili obrisano na srpskom jeziku.
 """
 
     decision: Optional[SupervisorDecision] = None
@@ -164,12 +150,27 @@ Pravila:
     if decision is None:
         msg_lower = user_message.lower()
         add_fields_list: List[FieldModificationSpec] = []
+        remove_fields_list: List[FieldRemovalSpec] = []
         update_options_list: List[UpdateFieldOptionsSpec] = []
+        delete_ent: Optional[str] = None
         new_subagent = None
         new_entity = None
 
-        if "prošir" in msg_lower or "prosir" in msg_lower or "ponud" in msg_lower or "opcij" in msg_lower:
-            # Pronađi prvo select polje u prvom entitetu (npr. tip_sezone)
+        is_delete = any(w in msg_lower for w in ["obriši", "obrisi", "ukloni", "izbriši", "izbrisi"])
+
+        if is_delete and ("evidencij" in msg_lower or "kartic" in msg_lower or "tabel" in msg_lower):
+            for ent in entities_summary:
+                if ent["entity_name"].lower() in msg_lower or ent["plural_label"].lower() in msg_lower:
+                    delete_ent = ent["entity_name"]
+                    break
+            reply_txt = f"Obrisao sam evidenciju '{delete_ent}' iz levog menija." if delete_ent else "Nisam pronašao navedenu evidenciju za brisanje."
+        elif is_delete and ("polje" in msg_lower or "kolon" in msg_lower):
+            quoted = re.findall(r"['\"„]([^'\"”]+)['\"”]", user_message)
+            target_label = quoted[0] if quoted else user_message.split()[-1].strip(" .\"'")
+            target_ent = "Putnik" if "putni" in msg_lower else (entities_summary[0]["entity_name"] if entities_summary else "Aranzman")
+            remove_fields_list.append(FieldRemovalSpec(target_entity_name=target_ent, field_name_or_label=target_label))
+            reply_txt = f"Uklonio sam polje '{target_label}' iz evidencije {target_ent}."
+        elif "prošir" in msg_lower or "prosir" in msg_lower or "ponud" in msg_lower:
             target_ent = entities_summary[0]["entity_name"] if entities_summary else "Aranzman"
             target_field = "tip_sezone"
             existing_opts: List[str] = []
@@ -180,91 +181,44 @@ Pravila:
                         target_field = fld["name"]
                         existing_opts = [o.lower() for o in fld.get("options", [])]
                         break
-
-            # Izvuci nove pojmove posle "na " ili pod navodnicima
             new_opts: List[str] = []
             if " na " in msg_lower:
                 tail = re.split(r"\s+na\s+", user_message, flags=re.IGNORECASE)[-1].strip(" .\"'")
                 if tail and tail.lower() not in existing_opts:
                     new_opts.append(tail[0].upper() + tail[1:])
-            if not new_opts:
-                quoted = re.findall(r"['\"„]([^'\"”]+)['\"”]", user_message)
-                for q in quoted:
-                    if q.lower() not in existing_opts:
-                        new_opts.append(q)
-
             if new_opts:
-                update_options_list.append(
-                    UpdateFieldOptionsSpec(
-                        target_entity_name=target_ent,
-                        field_name=target_field,
-                        add_options=new_opts
-                    )
-                )
-                reply_txt = f"Proširio sam padajući meni u evidenciji {target_ent} novim opcijama: {', '.join(new_opts)}."
-            else:
-                reply_txt = "Navedene opcije su već prisutne u ponudi."
-        elif "evidencij" in msg_lower or "tabel" in msg_lower or "kartic" in msg_lower:
+                update_options_list.append(UpdateFieldOptionsSpec(target_entity_name=target_ent, field_name=target_field, add_options=new_opts))
+            reply_txt = f"Proširio sam opcije u evidenciji {target_ent}: {', '.join(new_opts)}." if new_opts else "Opcije su ažurirane."
+        elif "evidencij" in msg_lower or "tabel" in msg_lower:
             quoted = re.findall(r"['\"„]([^'\"”]+)['\"”]", user_message)
-            plural_lbl = quoted[0] if quoted else "Turoperatori"
+            plural_lbl = quoted[0] if quoted else "Nova evidencija"
             ent_name = _slugify_sr(plural_lbl).capitalize()
-            raw_fields = []
-            if "poljima" in msg_lower:
-                after = re.split(r"poljima\s*:?\s*", user_message, flags=re.IGNORECASE)[-1]
-                after = re.sub(r"\s+i\s+", ", ", after)
-                raw_fields = [x.strip(" .") for x in after.split(",") if x.strip(" .")]
-            if not raw_fields:
-                raw_fields = ["Naziv partnera", "PIB", "Ugovorena provizija"]
             new_entity = NewEntitySpec(
                 entity_name=ent_name,
                 plural_label=plural_lbl,
-                fields=[
-                    FieldModificationSpec(
-                        target_entity_name=ent_name,
-                        name=_slugify_sr(lbl),
-                        label=lbl,
-                        field_type="number" if "proviz" in lbl.lower() or "cena" in lbl.lower() else "text",
-                        required=True,
-                        options=[]
-                    )
-                    for lbl in raw_fields
-                ]
+                fields=[FieldModificationSpec(target_entity_name=ent_name, name="naziv", label="Naziv", field_type="text", required=True)]
             )
-            reply_txt = f"Kreirao sam novu evidenciju '{plural_lbl}' sa poljima: {', '.join(raw_fields)}."
-        elif "polje" in msg_lower or "kolon" in msg_lower:
+            reply_txt = f"Kreirao sam novu evidenciju '{plural_lbl}'."
+        elif "polje" in msg_lower:
             target = "Putnik" if "putni" in msg_lower else (entities_summary[0]["entity_name"] if entities_summary else "Aranzman")
             quoted = re.findall(r"['\"„]([^'\"”]+)['\"”]", user_message)
             labels = quoted if quoted else ["Dodatna napomena"]
             for lbl in labels:
-                add_fields_list.append(
-                    FieldModificationSpec(
-                        target_entity_name=target,
-                        name=_slugify_sr(lbl),
-                        label=lbl,
-                        field_type="text",
-                        required=False,
-                        options=[]
-                    )
-                )
-            reply_txt = f"Dodao sam nova polja ({', '.join(labels)}) u evidenciju {target}."
-        elif "agent" in msg_lower:
-            new_subagent = NewSubAgentSpec(
-                agent_code="custom_" + _slugify_sr(user_message[:25]),
-                display_name="Specijalizovani Turistički Sub-Agent",
-                system_instruction=f"Zadatak za {company_name}: {user_message}"
-            )
-            reply_txt = "Kreirao sam i aktivirao novog specijalizovanog sub-agenta u levom meniju."
+                add_fields_list.append(FieldModificationSpec(target_entity_name=target, name=_slugify_sr(lbl), label=lbl, field_type="text"))
+            reply_txt = f"Dodao sam polja ({', '.join(labels)}) u {target}."
         else:
-            reply_txt = "Komanda je uspešno izvršena nad podacima agencije."
+            reply_txt = "Komanda je uspešno izvršena."
 
         decision = SupervisorDecision(
             reply=reply_txt,
             create_subagent=new_subagent,
             add_fields=add_fields_list,
+            remove_fields=remove_fields_list,
+            delete_entity_name=delete_ent,
             update_field_options=update_options_list,
             create_entity=new_entity,
             run_tools_on_latest_record=("proviz" in msg_lower or "sef" in msg_lower or "vaučer" in msg_lower),
-            run_installment_audit=("rat" in msg_lower or "dug" in msg_lower or "uplat" in msg_lower),
+            run_installment_audit=("rat" in msg_lower or "dug" in msg_lower),
             commission_rate=12.0
         )
 
@@ -272,21 +226,16 @@ Pravila:
     if decision.run_tools_on_latest_record:
         target_rec = passenger_records[0] if passenger_records else (records[0] if records else None)
         if target_rec:
-            workflow_output = run_record_workflow(
-                company_name=company_name,
-                pib=pib,
-                record_data=target_rec,
-                commission_rate=decision.commission_rate
-            )
+            workflow_output = run_record_workflow(company_name, pib, target_rec, decision.commission_rate)
 
-    installment_audit = None
-    if decision.run_installment_audit:
-        installment_audit = audit_passenger_installments(passenger_records)
+    installment_audit = audit_passenger_installments(passenger_records) if decision.run_installment_audit else None
 
     return {
         "reply": decision.reply,
         "new_subagent": decision.create_subagent.model_dump() if decision.create_subagent else None,
         "add_fields": [f.model_dump() for f in decision.add_fields],
+        "remove_fields": [r.model_dump() for r in decision.remove_fields],
+        "delete_entity_name": decision.delete_entity_name,
         "update_field_options": [u.model_dump() for u in decision.update_field_options],
         "create_entity": decision.create_entity.model_dump() if decision.create_entity else None,
         "workflow_output": workflow_output,

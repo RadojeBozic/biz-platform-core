@@ -1,11 +1,16 @@
-﻿from contextlib import asynccontextmanager
+﻿import os
+import re
+import uuid
+from pathlib import Path
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List
 from uuid import UUID
-from fastapi import FastAPI, Depends, HTTPException, status, Response
+from fastapi import FastAPI, Depends, HTTPException, status, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm.attributes import flag_modified
 
 from backend.app.core.database import engine, Base, get_db
@@ -19,11 +24,15 @@ from backend.app.models.tenant import Tenant, User, DynamicRecord
 from backend.app.schemas.blueprint import TenantBlueprint, CustomEntitySchema, CustomFieldSchema
 from agents.architect_agent.generator import generate_tenant_blueprint
 from agents.travel_suite.supervisor import run_record_workflow, ask_supervisor
+from agents.travel_suite.web_designer import default_website_blueprint, design_agency_website
 from agents.travel_suite.tools import (
     audit_passenger_installments,
     generate_voucher_pdf_bytes,
     generate_sef_ubl_xml,
 )
+
+UPLOAD_ROOT = Path("uploads")
+UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
 
 PASSENGER_ENTITY_SCHEMA = CustomEntitySchema(
     entity_name="Putnik",
@@ -40,6 +49,15 @@ PASSENGER_ENTITY_SCHEMA = CustomEntitySchema(
     ]
 )
 
+def _make_slug(name: str, suffix: str = "") -> str:
+    repl = {"č": "c", "ć": "c", "š": "s", "ž": "z", "đ": "dj"}
+    s = name.lower().strip()
+    for k, v in repl.items():
+        s = s.replace(k, v)
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    base = s or "agencija"
+    return f"{base}-{suffix}" if suffix else base
+
 def _ensure_travel_entities(bp: TenantBlueprint) -> TenantBlueprint:
     if bp.industry_code == "travel_agency":
         names = [e.entity_name for e in bp.custom_entities]
@@ -47,18 +65,41 @@ def _ensure_travel_entities(bp: TenantBlueprint) -> TenantBlueprint:
             bp.custom_entities.append(PASSENGER_ENTITY_SCHEMA)
     return bp
 
+async def _sync_tenant_defaults(tenant: Tenant, db: AsyncSession) -> TenantBlueprint:
+    bp = _ensure_travel_entities(TenantBlueprint.model_validate(tenant.blueprint_json))
+    dirty = False
+    if bp.model_dump() != tenant.blueprint_json:
+        tenant.blueprint_json = bp.model_dump()
+        flag_modified(tenant, "blueprint_json")
+        dirty = True
+    if not tenant.slug:
+        tenant.slug = _make_slug(tenant.company_name, str(tenant.id)[:4])
+        dirty = True
+    if not tenant.website_json:
+        tenant.website_json = default_website_blueprint(tenant.company_name, tenant.activity_description)
+        flag_modified(tenant, "website_json")
+        dirty = True
+    if dirty:
+        await db.commit()
+        await db.refresh(tenant)
+    return bp
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(text("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS slug VARCHAR(255) UNIQUE;"))
+        await conn.execute(text("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS website_json JSONB;"))
     yield
 
 app = FastAPI(
     title="Biz Platform Core API",
-    description="Multi-tenant B2B SaaS Meta-Generator sa Live App Customizer-om",
-    version="0.6.0",
+    description="Multi-tenant B2B SaaS Meta-Generator sa Upload-om, Web Sajt Studiom i brisanjem",
+    version="0.8.0",
     lifespan=lifespan
 )
+
+app.mount("/uploads", StaticFiles(directory=str(UPLOAD_ROOT)), name="uploads")
 
 app.add_middleware(
     CORSMiddleware,
@@ -83,14 +124,17 @@ class AuthTenantResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     tenant_id: UUID
+    slug: str
     company_name: str
     blueprint: TenantBlueprint
 
 class TenantWorkspaceResponse(BaseModel):
     tenant_id: UUID
+    slug: str
     company_name: str
     pib: str | None
     blueprint: TenantBlueprint
+    website_json: Dict[str, Any]
 
 class DynamicRecordCreate(BaseModel):
     data: Dict[str, Any]
@@ -107,6 +151,16 @@ class ExecuteWorkflowRequest(BaseModel):
 class SupervisorChatRequest(BaseModel):
     message: str
 
+class PublicBookingRequest(BaseModel):
+    ime_prezime: str
+    broj_pasosa: str
+    telefon: str
+    aranzman: str
+    datum_polaska: str
+    ukupna_cena: float
+    uplaceni_avans: float = 0.0
+    rok_uplate: str
+
 @app.post("/api/v1/auth/register-tenant", response_model=AuthTenantResponse)
 async def register_tenant(
     payload: OnboardingRequest,
@@ -117,13 +171,18 @@ async def register_tenant(
         raise HTTPException(status_code=400, detail="Korisnik sa ovim email-om već postoji.")
 
     blueprint = _ensure_travel_entities(generate_tenant_blueprint(payload.activity_description))
+    base_slug = _make_slug(payload.company_name)
+    slug_exists = await db.execute(select(Tenant).where(Tenant.slug == base_slug))
+    final_slug = _make_slug(payload.company_name, "rs") if slug_exists.scalar_one_or_none() else base_slug
 
     new_tenant = Tenant(
         company_name=payload.company_name,
+        slug=final_slug,
         pib=payload.pib,
         activity_description=payload.activity_description,
         industry_code=blueprint.industry_code,
-        blueprint_json=blueprint.model_dump()
+        blueprint_json=blueprint.model_dump(),
+        website_json=default_website_blueprint(payload.company_name, payload.activity_description)
     )
     db.add(new_tenant)
     await db.flush()
@@ -143,6 +202,7 @@ async def register_tenant(
     return AuthTenantResponse(
         access_token=token,
         tenant_id=new_tenant.id,
+        slug=new_tenant.slug,
         company_name=new_tenant.company_name,
         blueprint=blueprint
     )
@@ -159,17 +219,13 @@ async def login_tenant(
 
     tenant_res = await db.execute(select(Tenant).where(Tenant.id == user.tenant_id))
     tenant = tenant_res.scalar_one()
-
-    bp = _ensure_travel_entities(TenantBlueprint.model_validate(tenant.blueprint_json))
-    if bp.model_dump() != tenant.blueprint_json:
-        tenant.blueprint_json = bp.model_dump()
-        flag_modified(tenant, "blueprint_json")
-        await db.commit()
+    bp = await _sync_tenant_defaults(tenant, db)
 
     token = create_access_token(user_id=user.id, tenant_id=tenant.id)
     return AuthTenantResponse(
         access_token=token,
         tenant_id=tenant.id,
+        slug=tenant.slug,
         company_name=tenant.company_name,
         blueprint=bp
     )
@@ -179,18 +235,45 @@ async def get_my_workspace(
     current_tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db)
 ):
-    bp = _ensure_travel_entities(TenantBlueprint.model_validate(current_tenant.blueprint_json))
-    if bp.model_dump() != current_tenant.blueprint_json:
-        current_tenant.blueprint_json = bp.model_dump()
-        flag_modified(current_tenant, "blueprint_json")
-        await db.commit()
-
+    bp = await _sync_tenant_defaults(current_tenant, db)
     return TenantWorkspaceResponse(
         tenant_id=current_tenant.id,
+        slug=current_tenant.slug,
         company_name=current_tenant.company_name,
         pib=current_tenant.pib,
-        blueprint=bp
+        blueprint=bp,
+        website_json=current_tenant.website_json
     )
+
+# --- UPLOAD FOTOGRAFIJA I DOKUMENATA (IZOLOVANO PO TENANT-U) ---
+
+@app.post("/api/v1/upload")
+async def upload_tenant_file(
+    file: UploadFile = File(...),
+    current_tenant: Tenant = Depends(get_current_tenant)
+):
+    allowed_ext = {".jpg", ".jpeg", ".png", ".webp", ".pdf", ".doc", ".docx"}
+    orig_name = file.filename or "fajl"
+    ext = Path(orig_name).suffix.lower()
+    if ext not in allowed_ext:
+        raise HTTPException(status_code=400, detail="Dozvoljeni su samo JPG, PNG, WEBP, PDF i DOCX fajlovi.")
+
+    tenant_dir = UPLOAD_ROOT / str(current_tenant.id)
+    tenant_dir.mkdir(parents=True, exist_ok=True)
+    safe_filename = f"{uuid.uuid4().hex[:12]}{ext}"
+    dest_path = tenant_dir / safe_filename
+
+    content = await file.read()
+    dest_path.write_bytes(content)
+
+    public_url = f"http://127.0.0.1:8000/uploads/{current_tenant.id}/{safe_filename}"
+    return {
+        "url": public_url,
+        "filename": orig_name,
+        "is_image": ext in {".jpg", ".jpeg", ".png", ".webp"}
+    }
+
+# --- CRUD + BRISANJE ZAPISA ---
 
 @app.post("/api/v1/records/{entity_name}", response_model=DynamicRecordResponse)
 async def create_dynamic_record(
@@ -233,6 +316,40 @@ async def list_dynamic_records(
         )
         for r in records
     ]
+
+@app.delete("/api/v1/records/item/{record_id}")
+async def delete_dynamic_record(
+    record_id: UUID,
+    current_tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(DynamicRecord).where(
+            DynamicRecord.id == record_id,
+            DynamicRecord.tenant_id == current_tenant.id
+        )
+    )
+    record = result.scalar_one_or_none()
+    if not record:
+        raise HTTPException(status_code=404, detail="Zapis nije pronađen.")
+    await db.delete(record)
+    await db.commit()
+    return {"deleted": True, "id": str(record_id)}
+
+@app.delete("/api/v1/agents/{agent_code}")
+async def delete_subagent(
+    agent_code: str,
+    current_tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db)
+):
+    bp = dict(current_tenant.blueprint_json)
+    agents_list = [a for a in bp.get("enabled_agents", []) if a.get("agent_code") != agent_code]
+    bp["enabled_agents"] = agents_list
+    current_tenant.blueprint_json = bp
+    flag_modified(current_tenant, "blueprint_json")
+    await db.commit()
+    await db.refresh(current_tenant)
+    return {"updated_blueprint": current_tenant.blueprint_json}
 
 @app.post("/api/v1/agents/execute-record")
 async def execute_agents_on_record(
@@ -329,6 +446,31 @@ async def run_installment_audit_endpoint(
     passengers = [r.data for r in res.scalars().all()]
     return audit_passenger_installments(passengers)
 
+@app.post("/api/v1/agents/web-designer")
+async def chat_with_web_designer(
+    payload: SupervisorChatRequest,
+    current_tenant: Tenant = Depends(get_current_tenant),
+    db: AsyncSession = Depends(get_db)
+):
+    await _sync_tenant_defaults(current_tenant, db)
+    result = design_agency_website(
+        company_name=current_tenant.company_name,
+        activity_description=current_tenant.activity_description,
+        current_website=current_tenant.website_json,
+        user_message=payload.message
+    )
+    current_tenant.website_json = result["website"]
+    flag_modified(current_tenant, "website_json")
+    await db.commit()
+    await db.refresh(current_tenant)
+
+    return {
+        "reply": result["reply"],
+        "suggested_quick_replies": result["suggested_quick_replies"],
+        "website_json": current_tenant.website_json,
+        "slug": current_tenant.slug
+    }
+
 @app.post("/api/v1/agents/supervisor")
 async def chat_with_supervisor(
     payload: SupervisorChatRequest,
@@ -361,14 +503,12 @@ async def chat_with_supervisor(
     bp = dict(current_tenant.blueprint_json)
     changed = False
 
-    # 1. Dodavanje novog AI pod-agenta
     if ai_result.get("new_subagent"):
         agents_list = list(bp.get("enabled_agents", []))
         agents_list.append(ai_result["new_subagent"])
         bp["enabled_agents"] = agents_list
         changed = True
 
-    # 2. Live App Customizer: Dodavanje novih polja u postojeće entitete
     if ai_result.get("add_fields"):
         entities_list = list(bp.get("custom_entities", []))
         for new_f in ai_result["add_fields"]:
@@ -396,7 +536,30 @@ async def chat_with_supervisor(
                     changed = True
         bp["custom_entities"] = entities_list
 
-    # 2b. Live App Customizer: Proširenje opcija postojećeg padajućeg menija (select polja)
+    if ai_result.get("remove_fields"):
+        entities_list = list(bp.get("custom_entities", []))
+        for rem in ai_result["remove_fields"]:
+            t_ent = rem.get("target_entity_name", "").lower()
+            needle = rem.get("field_name_or_label", "").lower().strip()
+            for ent in entities_list:
+                if not t_ent or ent["entity_name"].lower() == t_ent:
+                    before_len = len(ent["fields"])
+                    ent["fields"] = [
+                        f for f in ent["fields"]
+                        if f["name"].lower() != needle and f["label"].lower() != needle
+                    ]
+                    if len(ent["fields"]) < before_len:
+                        changed = True
+        bp["custom_entities"] = entities_list
+
+    if ai_result.get("delete_entity_name"):
+        del_name = ai_result["delete_entity_name"].lower()
+        entities_list = list(bp.get("custom_entities", []))
+        filtered = [e for e in entities_list if e["entity_name"].lower() != del_name]
+        if len(filtered) < len(entities_list):
+            bp["custom_entities"] = filtered
+            changed = True
+
     if ai_result.get("update_field_options"):
         entities_list = list(bp.get("custom_entities", []))
         for upd in ai_result["update_field_options"]:
@@ -415,7 +578,6 @@ async def chat_with_supervisor(
                             fld["options"] = opts
         bp["custom_entities"] = entities_list
 
-    # 3. Live App Customizer: Kreiranje potpuno nove evidencije/tabele u levom meniju
     if ai_result.get("create_entity"):
         ce = ai_result["create_entity"]
         entities_list = list(bp.get("custom_entities", []))
@@ -449,3 +611,71 @@ async def chat_with_supervisor(
         "updated_blueprint": current_tenant.blueprint_json
     }
 
+@app.get("/api/v1/public/{slug}/site")
+async def get_public_agency_site(slug: str, db: AsyncSession = Depends(get_db)):
+    res = await db.execute(select(Tenant).where(Tenant.slug == slug))
+    tenant = res.scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Turistička agencija nije pronađena.")
+
+    bp = await _sync_tenant_defaults(tenant, db)
+    primary_entity = bp.custom_entities[0] if bp.custom_entities else None
+    season_options: List[str] = []
+    if primary_entity:
+        for fld in primary_entity.fields:
+            if fld.field_type == "select" and fld.options:
+                season_options = fld.options
+                break
+
+    rec_res = await db.execute(
+        select(DynamicRecord)
+        .where(
+            DynamicRecord.tenant_id == tenant.id,
+            DynamicRecord.entity_name == (primary_entity.entity_name if primary_entity else "Aranzman")
+        )
+        .order_by(DynamicRecord.created_at.desc())
+    )
+
+    HIDDEN_PUBLIC_KEYS = {"ime_turoperatora", "broj_ugovora", "ugovorena_provizija"}
+    offers = []
+    for r in rec_res.scalars().all():
+        clean_data = {k: v for k, v in r.data.items() if k not in HIDDEN_PUBLIC_KEYS}
+        offers.append({"id": str(r.id), "data": clean_data})
+
+    return {
+        "company_name": tenant.company_name,
+        "pib": tenant.pib,
+        "slug": tenant.slug,
+        "website": tenant.website_json,
+        "season_options": season_options,
+        "offers": offers
+    }
+
+@app.post("/api/v1/public/{slug}/book")
+async def submit_public_booking(
+    slug: str,
+    payload: PublicBookingRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(select(Tenant).where(Tenant.slug == slug))
+    tenant = res.scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Turistička agencija nije pronađena.")
+
+    passenger_record = DynamicRecord(
+        tenant_id=tenant.id,
+        entity_name="Putnik",
+        data={
+            "ime_prezime": f"{payload.ime_prezime} [ONLINE SAJT]",
+            "broj_pasosa": payload.broj_pasosa,
+            "telefon": payload.telefon,
+            "aranzman": payload.aranzman,
+            "datum_polaska": payload.datum_polaska,
+            "ukupna_cena": payload.ukupna_cena,
+            "uplaceni_avans": payload.uplaceni_avans,
+            "rok_uplate": payload.rok_uplate,
+        }
+    )
+    db.add(passenger_record)
+    await db.commit()
+    return {"status": "ok", "message": "Vaša rezervacija je uspešno evidentirana u sistemu agencije."}

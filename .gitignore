@@ -13,3 +13,5 @@ dist/
 # IDE
 .vscode/
 .idea/
+
+uploads/

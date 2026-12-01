@@ -2,6 +2,7 @@
 import OnboardingView from '../views/OnboardingView.vue'
 import LoginView from '../views/LoginView.vue'
 import WorkspaceView from '../views/WorkspaceView.vue'
+import PublicAgencyView from '../views/PublicAgencyView.vue'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -9,6 +10,7 @@ const router = createRouter({
     { path: '/', component: OnboardingView },
     { path: '/login', component: LoginView },
     { path: '/app', component: WorkspaceView },
+    { path: '/p/:slug', component: PublicAgencyView },
   ]
 })
 
