@@ -11,6 +11,7 @@ const activeEntityIndex = ref(0)
 const formValues = ref({})
 const editingRecordId = ref(null)
 const records = ref([])
+const availableArrangements = ref([])
 const isSavingRecord = ref(false)
 const isUploadingFile = ref(false)
 
@@ -40,6 +41,12 @@ const currentEntity = computed(() => {
   return workspace.value.blueprint.custom_entities[activeEntityIndex.value] || workspace.value.blueprint.custom_entities[0]
 })
 
+const primaryArrangementEntityName = computed(() => {
+  const ents = workspace.value?.blueprint?.custom_entities || []
+  const aranzmanEnt = ents.find(e => e.entity_name.toLowerCase().includes('aranzman'))
+  return aranzmanEnt ? aranzmanEnt.entity_name : (ents[0]?.entity_name || 'Aranzman')
+})
+
 function authHeaders() {
   const token = localStorage.getItem('biz_token')
   return {
@@ -56,6 +63,27 @@ function logout() {
 function selectEntity(idx) {
   activeTab.value = 'entity'
   activeEntityIndex.value = idx
+}
+
+function isArrangementLookupField(field) {
+  if (!currentEntity.value) return false
+  return currentEntity.value.entity_name === 'Putnik' && field.name === 'aranzman' && availableArrangements.value.length > 0
+}
+
+function onSelectArrangementForPassenger(selectedValue) {
+  formValues.value.aranzman = selectedValue
+  const match = availableArrangements.value.find(
+    a => (a.data?.destinacija || '') === selectedValue
+  )
+  if (match && match.data) {
+    if (match.data.datum_polaska) {
+      formValues.value.datum_polaska = match.data.datum_polaska
+    }
+    const price = match.data.cena_aranzmana ?? match.data.cena
+    if (price !== undefined && price !== null) {
+      formValues.value.ukupna_cena = Number(price)
+    }
+  }
 }
 
 function startEditRecord(rec) {
@@ -81,7 +109,16 @@ async function loadWorkspace() {
     return
   }
   workspace.value = await res.json()
-  await fetchRecords()
+  await Promise.all([fetchRecords(), fetchArrangementsLookup()])
+}
+
+async function fetchArrangementsLookup() {
+  const res = await fetch(API_BASE + '/records/' + primaryArrangementEntityName.value, {
+    headers: authHeaders()
+  })
+  if (res.ok) {
+    availableArrangements.value = await res.json()
+  }
 }
 
 async function fetchRecords() {
@@ -137,7 +174,7 @@ async function saveRecord() {
     if (res.ok) {
       editingRecordId.value = null
       formValues.value = {}
-      await fetchRecords()
+      await Promise.all([fetchRecords(), fetchArrangementsLookup()])
     }
   } finally {
     isSavingRecord.value = false
@@ -154,7 +191,7 @@ async function deleteRecord(recordId) {
     if (editingRecordId.value === recordId) {
       cancelEditRecord()
     }
-    await fetchRecords()
+    await Promise.all([fetchRecords(), fetchArrangementsLookup()])
   }
 }
 
@@ -272,10 +309,10 @@ async function sendToWebDesigner(customMessage = null) {
   }
 }
 
-watch(activeEntityIndex, () => {
+watch(activeEntityIndex, async () => {
   editingRecordId.value = null
   formValues.value = {}
-  fetchRecords()
+  await Promise.all([fetchRecords(), fetchArrangementsLookup()])
 })
 
 onMounted(loadWorkspace)
@@ -548,7 +585,7 @@ onMounted(loadWorkspace)
           </div>
         </section>
 
-        <!-- FORMA ZA UNOS I IZMENU -->
+        <!-- FORMA ZA UNOS I IZMENU (SA RELACIJSKIM POVEZIVANJEM ARANŽMANA) -->
         <div>
           <div class="flex items-center justify-between mb-4">
             <h2 class="text-xl font-bold text-white">{{ currentEntity.plural_label }}</h2>
@@ -565,10 +602,29 @@ onMounted(loadWorkspace)
             <div v-for="field in currentEntity.fields" :key="field.name">
               <label class="block text-xs text-slate-300 mb-1">
                 {{ field.label }} <span v-if="field.required" class="text-rose-400">*</span>
+                <span v-if="isArrangementLookupField(field)" class="text-[11px] text-sky-400 ml-1">(auto-popunjava cenu i polazak)</span>
               </label>
 
+              <!-- Relacijski padajući meni za izbor postojećeg aranžmana kod unosa putnika -->
               <select
-                v-if="field.field_type === 'select'"
+                v-if="isArrangementLookupField(field)"
+                :value="formValues[field.name] || ''"
+                @change="onSelectArrangementForPassenger($event.target.value)"
+                :required="field.required"
+                class="w-full bg-slate-950 border border-sky-500/50 rounded-lg px-3 py-2 text-sm text-white"
+              >
+                <option value="" disabled>Izaberi postojeći aranžman iz baze...</option>
+                <option
+                  v-for="ar in availableArrangements"
+                  :key="ar.id"
+                  :value="ar.data.destinacija"
+                >
+                  {{ ar.data.destinacija }} — {{ ar.data.cena_aranzmana || 0 }} EUR (polazak: {{ ar.data.datum_polaska || '-' }})
+                </option>
+              </select>
+
+              <select
+                v-else-if="field.field_type === 'select'"
                 v-model="formValues[field.name]"
                 :required="field.required"
                 class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
